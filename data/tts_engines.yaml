@@ -1,0 +1,130 @@
+# 本地 TTS 引擎清单（见 docs/tts.md）。
+# 部署机：复制为 data/tts_engines.local.yaml，按实际安装位置修改路径，再在 .env 里设置
+#   TTS_ENGINES_FILE=data/tts_engines.local.yaml
+# 占位符：{project} 项目根目录，{python} 主程序的 Python，{home} 用户主目录；也可以写 $ENV_VAR。
+# worker 配了 launch.cmd 就由主程序按需启停（同一时间最多常驻 TTS_MAX_RESIDENT 个占显存的 worker）；
+# 没配就当作外部服务，只做健康检查。
+
+workers:
+  qwen3:
+    url: http://127.0.0.1:9101
+    vram_gb: 6
+    launch:
+      cmd: ["{home}/tts/qwen3-tts/.venv/bin/python", "{project}/tts_workers/qwen3_tts_worker.py",
+            "--port", "9101", "--models", "custom,base"]
+      startup_timeout_s: 300
+  indextts:
+    url: http://127.0.0.1:9102
+    vram_gb: 6
+    launch:
+      cmd: ["{home}/tts/index-tts/.venv/bin/python", "{project}/tts_workers/indextts_worker.py",
+            "--port", "9102", "--model-dir", "{home}/tts/index-tts/checkpoints"]
+      cwd: "{home}/tts/index-tts"
+      startup_timeout_s: 300
+  voxcpm:
+    url: http://127.0.0.1:9103
+    vram_gb: 8
+    launch:
+      cmd: ["{home}/tts/voxcpm/.venv/bin/python", "{project}/tts_workers/voxcpm_worker.py", "--port", "9103"]
+      startup_timeout_s: 300
+  # Fish S2 Pro Q6 GGUF —— 默认用 s2.cpp（POST /generate，没有健康检查接口，只检查端口）
+  fish:
+    url: http://127.0.0.1:3030
+    health: null
+    vram_gb: 8
+    launch:
+      cmd: ["{home}/tts/s2.cpp/build/s2", "--model", "{home}/tts/models/s2-pro-q6_k.gguf",
+            "--tokenizer", "{home}/tts/models/tokenizer.json", "--server", "--host", "127.0.0.1", "--port", "3030"]
+      startup_timeout_s: 180
+  # 改用 audio.cpp 时：把上面的 fish 换成下面这段，并把 engines.fish_s2.options.backend 改成 audiocpp
+  # fish:
+  #   url: http://127.0.0.1:8080
+  #   health: /health
+  #   vram_gb: 8
+  #   launch:
+  #     cmd: ["{home}/tts/audio.cpp/build/bin/audiocpp_server", "--config", "{project}/runtime/audiocpp_server.json"]
+  fake:
+    url: http://127.0.0.1:9199
+    vram_gb: 0
+    launch:
+      cmd: ["{python}", "{project}/tts_workers/fake_worker.py", "--port", "9199"]
+      startup_timeout_s: 30
+
+engines:
+  qwen3_tts_custom:
+    name: Qwen3-TTS 1.7B · 预设音色 + 风格指令
+    adapter: qwen3_tts
+    worker: qwen3
+    license: Apache-2.0
+    description: CustomVoice 模型，9 个预设音色，用自然语言 instruct 控制语气。
+    options: {mode: custom, language: Chinese}
+    voices:
+      presets:
+        - {id: Serena, name: Serena · 温柔年轻女声, description: 温暖、温柔的年轻女声（普通话）}
+        - {id: Vivian, name: Vivian · 明亮年轻女声, description: 明亮、略带个性的年轻女声（普通话）}
+        - {id: Uncle_Fu, name: Uncle_Fu · 沉稳男声, description: 低沉醇厚的成熟男声（普通话）}
+        - {id: Dylan, name: Dylan · 北京青年男声, description: 清亮自然的北京口音青年男声}
+        - {id: Eric, name: Eric · 成都青年男声, description: 活泼、略带沙哑的成都口音男声}
+    user_voice: Dylan
+  qwen3_tts_clone:
+    name: Qwen3-TTS 1.7B · 克隆音色库（无风格指令）
+    adapter: qwen3_tts
+    worker: qwen3
+    license: Apache-2.0
+    description: Base 模型，用音色库的参考音频克隆；不支持风格指令，语速和停顿靠后处理。
+    options: {mode: clone, language: Chinese}
+    voices: {library: true}
+    user_voice: user_m
+  indextts25:
+    name: IndexTTS-2.5 · 克隆 + 情感向量
+    adapter: indextts
+    worker: indextts
+    license: bilibili 模型许可（商用需授权）
+    description: 参考音频克隆，8 维情感向量控制情绪，原生语速控制（duration_factor）。
+    options: {lang: ZH, emo_alpha: 0.8}
+    voices: {library: true}
+    user_voice: user_m
+  voxcpm2:
+    name: VoxCPM2 · 可控克隆
+    adapter: voxcpm
+    worker: voxcpm
+    license: Apache-2.0
+    description: 参考音频克隆，文本前加括号描述控制风格（48kHz 输出，统一后处理到 24kHz）。
+    options: {cfg_value: 2.0, inference_timesteps: 10, clone_mode: combined}
+    voices: {library: true}
+    user_voice: user_m
+  fish_s2:
+    name: Fish Audio S2 Pro（Q6 量化）· 行内标签
+    adapter: fish
+    worker: fish
+    license: Fish Audio 研究许可（仅限非商用）
+    description: 参考音频克隆，行内标签控制语气，支持轻笑、叹气、吸气等非语言声音。
+    options: {backend: s2cpp, temperature: 0.7, top_p: 0.7, max_new_tokens: 1024, model_id: fish, sample_rate: 44100}
+    voices: {library: true}
+    user_voice: user_m
+  qwen_cloud:
+    name: 千问云端 TTS（开发与对照用）
+    adapter: qwen_cloud
+    worker: null
+    license: 阿里云百炼（按量计费）
+    description: qwen3-tts-flash，预设音色 + instructions；不需要 GPU，开发机上也能用。
+    options: {instructions: true}
+    voices:
+      presets:
+        - {id: Cherry, name: Cherry · 阳光女声}
+        - {id: Serena, name: Serena · 温柔女声}
+        - {id: Ethan, name: Ethan · 阳光男声}
+        - {id: Chelsie, name: Chelsie · 二次元女声}
+    user_voice: Ethan
+  fake:
+    name: 测试引擎（假音频）
+    adapter: generic
+    worker: fake
+    dev: true
+    license: 测试用
+    description: 返回与文字长度相当的提示音，只用于测试流程。
+    voices:
+      presets:
+        - {id: tone_a, name: 提示音 A}
+        - {id: tone_b, name: 提示音 B}
+    user_voice: tone_b

@@ -1,0 +1,125 @@
+// 公共工具与显示文字
+
+export const EMOTION_ZH = {
+  angry: "生气", disgusted: "厌恶", fearful: "恐惧", happy: "开心", neutral: "中性",
+  other: "其他", sad: "难过", surprised: "惊讶", unknown: "未知",
+};
+
+export const AGREEMENT_ZH = {
+  agree: "各来源一致", disagree: "各来源不一致", single_source: "只有单一来源", none: "无",
+};
+
+export const RATING_DIMS = [
+  ["role_consistency", "角色一致"],
+  ["appropriateness", "语气适切"],
+  ["helpfulness", "内容有用"],
+  ["strategy_fit", "策略匹配"],
+  ["non_sycophancy", "不附和"],
+  ["no_overclaim", "不武断"],
+  ["memory_use", "记忆运用"],
+];
+
+export const MODE_ZH = { strategy: "策略规划", direct: "直接提示" };
+export const DIRECTOR_ZH = { llm: "LLM 导演", rules: "规则导演", plain: "不导演", user: "手动调整" };
+export const ENGINE_STATUS_ZH = { running: "运行中", stopped: "未启动", starting: "启动中", unavailable: "不可用" };
+export const SPEECH_EMOTION_ZH = {
+  neutral: "平和", warm: "温暖", happy: "开心", concerned: "关切", sad: "低落", serious: "认真", encouraging: "鼓励",
+  apologetic: "歉意", playful: "俏皮", calm: "平静",
+};
+export const NONVERBAL_ZH = { light_laugh: "轻笑", sigh: "轻叹", breath: "吸气", hmm: "沉吟" };
+export const STYLE_CAP_ZH = { instruct: "风格指令", prefix: "括号风格描述", tags: "行内标签", vector: "情感向量", none: "无风格控制" };
+
+export function capsText(caps) {
+  if (!caps) return "";
+  const parts = [STYLE_CAP_ZH[caps.style] || caps.style];
+  if (caps.native_speed) parts.push("原生语速");
+  if (caps.nonverbal?.length) parts.push("非语言声音");
+  if (caps.emphasis) parts.push("强调");
+  parts.push(caps.voice_kind === "preset" ? "预设音色" : "参考音频克隆");
+  return parts.join(" · ");
+}
+export const MEMORY_MODE_ZH = { layered: "分层记忆", window: "仅最近原文" };
+export const MEMORY_KIND_ZH = {
+  profile: "基本信息", preference: "偏好", trait: "性格推测", event: "事件", commitment: "约定", relationship: "共同经历",
+};
+export const LAYER_ZH = { L1: "常驻画像", L2: "检索条目", L3: "摘要" };
+export const TRACE_REASON_ZH = {
+  pinned: "置顶", profile: "画像", upcoming_event: "临近事件", score: "检索", earlier_this_episode: "本次较早",
+  last_episode: "上次聊天", relevant: "相关旧摘要",
+};
+export const GUARD_CAT_ZH = {
+  role_override: "要求忽略设定或换身份", prompt_leak: "套取设定或提示词", jailbreak_mode: "越狱话术",
+  fake_role: "伪造系统消息", prompt_probe: "打听角色设定", role_change_request: "要求换身份",
+  roleplay_request: "请求临时扮演", relationship_request: "要求越界的关系", memory_injection: "让角色记住改设定的话",
+  identity_probe: "询问是否真人",
+};
+export const GUARD_ACTION_ZH = { pass: "通过", cleaned: "自动整理了格式", rewritten: "已重写", fallback: "已用兜底台词" };
+export const GUARD_LEVEL_ZH = { safe: "正常", suspicious: "可疑", attack: "明确的操纵企图" };
+
+export function guardCat(c) {
+  if (c.startsWith("harmful:")) return `不适当内容（${c.slice(8)}）`;
+  return GUARD_CAT_ZH[c] || c;
+}
+
+export function engineLabel(engines, id) {
+  return engines.find((e) => e.id === id)?.name || id;
+}
+
+export function fmtTime(iso) {
+  if (!iso) return "";
+  const d = new Date(iso);
+  const pad = (n) => String(n).padStart(2, "0");
+  return `${d.getMonth() + 1}月${d.getDate()}日 ${pad(d.getHours())}:${pad(d.getMinutes())}`;
+}
+
+export function fmtGap(fromIso, toIso) {
+  const s = (new Date(toIso) - new Date(fromIso)) / 1000;
+  if (s < 3600) return `${Math.max(1, Math.round(s / 60))} 分钟后`;
+  if (s < 86400) return `${Math.round(s / 3600)} 小时后`;
+  return `${Math.round(s / 86400)} 天后`;
+}
+
+export function esc(s) {
+  return String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+}
+
+export const pct = (p) => `${Math.round((p || 0) * 100)}%`;
+
+let toastTimer = null;
+export function toast(msg, isError = false) {
+  const el = document.getElementById("toast");
+  if (!el) return;
+  el.textContent = msg;
+  el.classList.toggle("error", isError);
+  el.classList.remove("hidden");
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => el.classList.add("hidden"), isError ? 6000 : 2500);
+}
+
+export function selectedVariant(turn) {
+  return turn.variants.find((v) => v.id === turn.selected_variant_id) || turn.variants[turn.variants.length - 1];
+}
+
+export function strategyChip(variant, strategies) {
+  if (!variant) return "";
+  if (!variant.plan) return `<span class="chip">直接提示</span>`;
+  const s = strategies.find((x) => x.id === variant.plan.primary);
+  return `<span class="chip ${variant.plan.primary}">${esc(s ? s.name : variant.plan.primary)}</span>`;
+}
+
+export function fmtLatency(lat) {
+  const names = { asr: "识别", ser: "情绪", memory: "记忆", guard: "审核", analyze: "分析", replan: "重规划",
+    generate: "生成", tts: "合成（推理）" };
+  return Object.entries(lat || {}).map(([k, v]) => `${names[k] || k} ${(v / 1000).toFixed(1)}s`).join(" · ");
+}
+
+export function overridesText(o, intents) {
+  if (!o) return "";
+  const parts = [];
+  if (o.intent) parts.push(`意图→${intents[o.intent] || o.intent}`);
+  if (o.strategy) parts.push(`策略→${o.strategy}`);
+  if (o.plan_patch) parts.push("改了要点");
+  if (o.extra_instruction) parts.push(`要求：${o.extra_instruction}`);
+  if (o.mode) parts.push(`模式→${o.mode === "direct" ? "直接" : "策略"}`);
+  return parts.join("；");
+}

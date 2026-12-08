@@ -1,0 +1,23 @@
+# 音色库：供克隆类引擎（Qwen3-TTS Base、IndexTTS-2.5、VoxCPM2、Fish S2）共用。
+# ref_audio 默认由 scripts/make_voices.py 用 Qwen3-TTS VoiceDesign 按 description 生成（合成音色，不涉及任何真人）；
+# 也可以换成自己的录音（需本人同意），ref_text 必须与录音内容逐字一致。
+# 所有克隆引擎使用同一个参考音频，比较时更公平。
+voices:
+  - id: xiaozhou_f
+    name: 小舟 · 清亮女声
+    description: 二十岁左右的中国女大学生，普通话标准，声音清亮温和，语速适中，说话带一点笑意，亲切自然，不做作
+    ref_text: 期中没考好确实挺闷的。要不先跟我说说，是哪部分最让你卡住？咱们一步一步来，我陪你把它理清楚。
+    ref_audio: refs/xiaozhou_f.wav
+    source: voice_design
+  - id: xiaozhou_m
+    name: 小舟 · 温和男声
+    description: 二十岁左右的中国男大学生，普通话标准，声音温和干净，语速适中，语气真诚放松
+    ref_text: 期中没考好确实挺闷的。要不先跟我说说，是哪部分最让你卡住？咱们一步一步来，我陪你把它理清楚。
+    ref_audio: refs/xiaozhou_m.wav
+    source: voice_design
+  - id: user_m
+    name: 用户台词 · 男声（有声短剧用）
+    description: 二十岁左右的中国男大学生，普通话，声音普通自然，略带疲惫感
+    ref_text: 我最近复习有点跟不上，高数作业也拖了好几天，心里挺烦的。
+    ref_audio: refs/user_m.wav
+    source: voice_design

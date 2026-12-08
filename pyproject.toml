@@ -1,0 +1,41 @@
+[build-system]
+requires = ["setuptools>=68", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "eqrole"
+version = "0.3.0"
+description = "高情商角色扮演助手：显式回应策略 + 语音交互的角色对话工具"
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = [
+    "fastapi>=0.110",
+    "uvicorn[standard]>=0.29",
+    "python-multipart>=0.0.9",
+    "pydantic>=2.6",
+    "pydantic-settings>=2.2",
+    "pyyaml>=6.0",
+    "jinja2>=3.1",
+    "openai>=1.30",          # 千问 LLM / ASR（DashScope OpenAI 兼容接口）
+    "dashscope>=1.24.6",     # 千问云端 TTS（qwen3-tts-flash，开发与对照用）
+    "httpx>=0.27",           # 调用本地 TTS worker
+    "numpy>=1.26",
+    "scipy>=1.11",           # 音频后处理：高质量重采样、WSOLA 变速
+]
+
+[project.optional-dependencies]
+dev = ["pytest>=8"]
+# 本地语音情绪识别 emotion2vec+（部署机建议安装 CUDA 版 torch）
+ser = ["torch>=2.3", "torchaudio>=2.3", "funasr>=1.1", "modelscope>=1.15"]
+# 本地安全审核 Qwen3Guard-Gen（部署机 GPU；Qwen3 架构需要较新的 transformers）
+guard = ["torch>=2.7", "transformers>=4.51", "accelerate>=0.30", "bitsandbytes>=0.45", "modelscope>=1.15"]
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.setuptools.package-data]
+eqrole = ["prompts/*.md"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-q"

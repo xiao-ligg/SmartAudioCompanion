@@ -1,0 +1,87 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>角色实例 · 高情商角色扮演助手</title>
+  <link rel="stylesheet" href="css/style.css">
+  <script type="module" src="js/home.js"></script>
+</head>
+<body>
+<header class="topbar">
+  <div class="brand">高情商角色扮演助手</div>
+  <div id="status" class="status"></div>
+  <nav><a href="index.html" class="active">角色实例</a><a href="replay.html">回放与对比</a><a href="listen.html">盲听评测</a></nav>
+</header>
+
+<main class="home">
+  <div class="home-head">
+    <div>
+      <h2>我的角色实例</h2>
+      <p class="muted small">从角色卡创建实例，创建时就确定音色和基础设定，之后不能修改。每个实例只有一条对话，有自己的记忆。同一张角色卡可以创建多个实例。</p>
+    </div>
+    <button id="btn-new" class="btn primary">＋ 创建角色实例</button>
+  </div>
+  <div class="home-filters">
+    <input id="f-tag" placeholder="按标签筛选，例如 exp:20261208">
+    <label class="check small"><input type="checkbox" id="f-exp"> 显示实验脚本生成的实例</label>
+  </div>
+  <div id="instance-grid" class="instance-grid"></div>
+</main>
+
+<dialog id="create-dialog" class="dialog">
+  <form id="create-form" method="dialog">
+    <h3>创建角色实例</h3>
+    <div class="dialog-grid">
+      <div>
+        <label>角色卡 <select id="c-card"></select></label>
+        <div id="c-card-preview" class="role-card small"></div>
+        <label>实例名称 <input id="c-label" maxlength="40" placeholder="默认用角色名"></label>
+        <label>回应模式
+          <select id="c-mode">
+            <option value="strategy">策略规划（感知 → 策略 → 生成）</option>
+            <option value="direct">直接角色提示（对照组）</option>
+          </select>
+        </label>
+        <label>记忆模式
+          <select id="c-memory">
+            <option value="layered">分层记忆（画像 + 长期条目 + 摘要 + 最近原文）</option>
+            <option value="window">仅最近原文（对照组，不保存长期记忆）</option>
+          </select>
+        </label>
+        <label>情境（可选） <select id="c-scenario"><option value="">自由对话</option></select></label>
+        <label id="c-intro-row">初始信息（可选，会作为一条置顶记忆）
+          <textarea id="c-intro" maxlength="120" placeholder="例如：叫我阿宁，计算机专业大二"></textarea>
+        </label>
+      </div>
+      <div>
+        <label>TTS 引擎 <select id="c-engine"></select></label>
+        <div id="c-engine-info" class="small muted"></div>
+        <label>音色 <select id="c-voice"></select></label>
+        <div id="c-voice-info" class="small muted"></div>
+        <label>基础风格描述 <textarea id="c-style" maxlength="40" placeholder="例如：像同龄的大学同学聊天，亲切自然"></textarea></label>
+        <div id="c-sliders"></div>
+        <label>配音导演
+          <select id="c-director">
+            <option value="llm">LLM 导演：按策略和语境逐段标注风格、情绪、停顿（推荐）</option>
+            <option value="rules">规则导演：按策略查表、按标点分段</option>
+            <option value="plain">不导演：整句只用基础风格（基线）</option>
+          </select>
+        </label>
+        <details><summary class="small muted">高级参数（JSON，可选）</summary>
+          <textarea id="c-params" placeholder='例如 {"temperature": 0.6}'></textarea></details>
+        <div class="btn-row"><button type="button" class="btn" id="c-preview">试听</button>
+          <span id="c-preview-state" class="small muted"></span></div>
+        <div class="lock-note"><b>注意：</b>创建后 TTS 引擎、音色、基础风格和配音导演都不能修改；想换就新建一个实例（这样评测时可以比较不同引擎的实例）。每一轮仍然可以在“配音脚本”里调整风格、语速和停顿后重新合成。</div>
+      </div>
+    </div>
+    <div class="btn-row dialog-actions">
+      <button type="button" class="btn" id="c-cancel">取消</button>
+      <button type="submit" class="btn primary" id="c-submit" value="create">创建并开始对话</button>
+    </div>
+  </form>
+</dialog>
+
+<div id="toast" class="toast hidden"></div>
+</body>
+</html>

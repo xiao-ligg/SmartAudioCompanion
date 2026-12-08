@@ -1,0 +1,73 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>对话 · 高情商角色扮演助手</title>
+  <link rel="stylesheet" href="css/style.css">
+  <!-- 浏览器端 VAD（Silero），用于连续语音对话；加载失败时可用“按住说话” -->
+  <script src="https://cdn.jsdelivr.net/npm/onnxruntime-web@1.22.0/dist/ort.wasm.min.js"></script>
+  <script src="https://cdn.jsdelivr.net/npm/@ricky0123/vad-web@0.0.31/dist/bundle.min.js"></script>
+  <script type="module" src="js/chat.js"></script>
+</head>
+<body>
+<header class="topbar">
+  <div class="brand">高情商角色扮演助手</div>
+  <div id="status" class="status"></div>
+  <nav><a href="index.html">角色实例</a><a href="replay.html" id="nav-replay">回放与对比</a><a href="listen.html">盲听评测</a></nav>
+</header>
+
+<main class="layout">
+  <aside class="col left">
+    <section class="card">
+      <h3>角色实例 <span class="badge lock" title="音色与基础设定在创建时锁定">设定已锁定</span></h3>
+      <div id="inst-info" class="role-card"></div>
+    </section>
+
+    <section class="card hidden" id="scenario-card">
+      <h3>情境</h3>
+      <div id="scenario-info" class="muted small"></div>
+      <button id="script-next" class="btn ghost block hidden">发送脚本下一句</button>
+    </section>
+
+    <section class="card">
+      <h3>语音</h3>
+      <label class="check"><input type="checkbox" id="autoplay" checked> 自动合成并播放回复</label>
+    </section>
+
+    <section class="card small">
+      <a href="index.html">← 返回实例列表</a><br>
+      <a id="link-replay" href="replay.html">在回放页查看 / 评分</a><br>
+      <a id="link-export" href="#" download>导出对话脚本（Markdown）</a>
+    </section>
+  </aside>
+
+  <section class="col chat">
+    <div id="messages" class="messages"></div>
+    <div class="composer">
+      <div class="mic-row">
+        <button id="mic-toggle" class="mic">开始连续语音对话</button>
+        <button id="ptt" class="btn ghost" title="按住录音，松开发送">按住说话</button>
+        <span class="mic-dot" id="mic-dot"></span>
+        <span id="mic-state" class="muted small">麦克风未开启</span>
+      </div>
+      <form id="text-form" class="text-row">
+        <input id="text-input" placeholder="也可以直接打字……" autocomplete="off">
+        <button class="btn primary" type="submit">发送</button>
+      </form>
+    </div>
+  </section>
+
+  <aside class="col right">
+    <div class="tabs">
+      <button class="tab active" data-tab="panel">本轮分析</button>
+      <button class="tab" data-tab="memory-panel">记忆</button>
+    </div>
+    <div id="panel" class="panel"><p class="muted">点击一条角色回复，查看声音证据、意图、不确定判断、回应策略、防护和本轮载入的记忆。</p></div>
+    <div id="memory-panel" class="panel hidden"></div>
+  </aside>
+</main>
+
+<div id="toast" class="toast hidden"></div>
+</body>
+</html>

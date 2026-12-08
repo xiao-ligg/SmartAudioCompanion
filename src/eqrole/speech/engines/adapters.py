@@ -1,0 +1,191 @@
+"""各引擎的适配器。映射规则见 docs/tts.md。"""
+
+from __future__ import annotations
+
+import json
+import time
+
+import httpx
+
+from ...schemas import SpeechSegment
+from ..base import TTSError
+from .base import EngineAdapter, EngineCaps, SegmentAudio, WorkerAdapter, common_dropped, decode_audio, zh_style
+
+# IndexTTS-2.5 情感向量顺序：happy, angry, sad, afraid, disgusted, melancholic, surprised, calm
+EMO_VECTORS = {
+    "neutral": [0, 0, 0, 0, 0, 0, 0, 1.0],
+    "calm": [0, 0, 0, 0, 0, 0, 0, 1.0],
+    "warm": [0.4, 0, 0, 0, 0, 0, 0, 0.6],
+    "happy": [0.8, 0, 0, 0, 0, 0, 0.05, 0.15],
+    "concerned": [0, 0, 0.1, 0, 0, 0.35, 0, 0.55],
+    "sad": [0, 0, 0.55, 0, 0, 0.4, 0, 0.05],
+    "serious": [0, 0, 0, 0, 0, 0.1, 0, 0.9],
+    "encouraging": [0.6, 0, 0, 0, 0, 0, 0, 0.4],
+    "apologetic": [0, 0, 0.1, 0, 0, 0.4, 0, 0.5],
+    "playful": [0.7, 0, 0, 0, 0, 0, 0.2, 0.1],
+}
+
+# Fish S2：情绪 → 英文语气标签（固定映射，不直接使用 LLM 写的自由文本）
+FISH_TONES = {
+    "warm": "warm gentle tone", "happy": "warm and happy", "concerned": "soft caring tone",
+    "sad": "soft low voice", "serious": "calm serious tone", "encouraging": "warm encouraging tone",
+    "apologetic": "soft apologetic tone", "playful": "light playful tone", "calm": "calm tone",
+}
+FISH_NONVERBAL = {"light_laugh": "[chuckle]", "sigh": "[sigh]", "breath": "[inhale]", "hmm": "[short pause]"}
+
+
+def emo_vector(emotion: str, intensity: float) -> list[float]:
+    base = EMO_VECTORS.get(emotion, EMO_VECTORS["neutral"])
+    scale = 0.3 + intensity  # 0.3–0.9：强度越高，情绪分量越明显
+    vec = [round(min(0.9, v * scale), 3) for v in base[:7]]
+    calm = round(max(0.1, 1.0 - sum(vec)), 3) if base[7] else 0.0
+    return vec + [calm]
+
+
+class Qwen3TTSAdapter(WorkerAdapter):
+    """Qwen3-TTS 1.7B：custom（预设音色 + instruct）/ clone（音色库参考音频，无风格指令）。"""
+
+    @property
+    def caps(self) -> EngineCaps:  # type: ignore[override]
+        if self.options.get("mode") == "clone":
+            return EngineCaps(style="none", voice_kind="library")
+        return EngineCaps(style="instruct", voice_kind="preset")
+
+    def payload(self, seg, voice, binding):
+        p = {"mode": self.options.get("mode", "custom"), "text": seg.text,
+             "language": self.options.get("language", "Chinese")}
+        if p["mode"] == "clone":
+            p.update(ref_audio=str(voice.ref_audio), ref_text=voice.ref_text)
+        else:
+            p.update(speaker=voice.preset, instruct=zh_style(seg, binding.base_style))
+        return p, False, []
+
+
+class IndexTTSAdapter(WorkerAdapter):
+    """IndexTTS-2.5：克隆 + 8 维情感向量 + 原生语速（duration_factor）。"""
+
+    caps = EngineCaps(style="vector", native_speed=True, voice_kind="library")
+
+    def payload(self, seg, voice, binding):
+        rate = binding.base_speed * seg.speed
+        p = {"text": seg.text, "spk_audio_prompt": str(voice.ref_audio), "lang": self.options.get("lang", "ZH"),
+             "emo_vector": emo_vector(seg.emotion, seg.emotion_intensity),
+             "emo_alpha": float(self.options.get("emo_alpha", 0.8)),
+             "duration_factor": round(max(0.5, min(2.0, 1.0 / rate)), 3)}
+        dropped = ["风格描述（用情感向量代替）"] if seg.style else []
+        return p, True, dropped
+
+
+class VoxCPMAdapter(WorkerAdapter):
+    """VoxCPM2：参考音频克隆 + 文本前括号风格描述（可控克隆）。"""
+
+    caps = EngineCaps(style="prefix", voice_kind="library")
+
+    def payload(self, seg, voice, binding):
+        style = zh_style(seg, binding.base_style)
+        p = {"text": f"({style}){seg.text}" if style else seg.text, "reference_wav_path": str(voice.ref_audio),
+             "cfg_value": float(self.options.get("cfg_value", 2.0)),
+             "inference_timesteps": int(self.options.get("inference_timesteps", 10))}
+        if self.options.get("clone_mode", "combined") == "combined" and voice.ref_text:
+            p.update(prompt_wav_path=str(voice.ref_audio), prompt_text=voice.ref_text)
+        return p, False, []
+
+
+class GenericAdapter(WorkerAdapter):
+    """测试用 fake worker（假音频）；也可以对接任何实现同一协议的 worker。"""
+
+    caps = EngineCaps(style="instruct", nonverbal=("light_laugh", "sigh", "breath", "hmm"), emphasis=True,
+                      voice_kind="preset")
+
+    def payload(self, seg, voice, binding):
+        return {"text": seg.text, "voice": voice.preset or voice.id, "instruct": zh_style(seg, binding.base_style),
+                "nonverbal": seg.nonverbal}, False, []
+
+
+def fish_text(seg: SpeechSegment) -> str:
+    parts = []
+    tone = FISH_TONES.get(seg.emotion)
+    if tone:
+        parts.append(f"[{'slightly ' if seg.emotion_intensity < 0.3 else ''}{tone}]")
+    if seg.nonverbal:
+        parts.append(FISH_NONVERBAL[seg.nonverbal])
+    text = seg.text
+    for w in seg.emphasis:
+        text = text.replace(w, f"[emphasis]{w}", 1)
+    parts.append(text)
+    return " ".join(parts)
+
+
+class FishS2Adapter(EngineAdapter):
+    """Fish Audio S2 Pro（GGUF 量化）：s2.cpp（POST /generate，multipart）或 audio.cpp（/v1/audio/speech）。
+    行内标签：语气、非语言声音、强调。"""
+
+    caps = EngineCaps(style="tags", nonverbal=("light_laugh", "sigh", "breath", "hmm"), emphasis=True,
+                      voice_kind="library")
+
+    def synthesize_segment(self, seg, voice, binding):
+        text = fish_text(seg)
+        backend = self.options.get("backend", "s2cpp")
+        params = {k: self.options[k] for k in ("temperature", "top_p", "top_k", "max_new_tokens") if k in self.options}
+        params.update(binding.engine_params)
+        t0 = time.perf_counter()
+        try:
+            if backend == "audiocpp":
+                body = {"model": self.options.get("model_id", "fish"), "input": text, "voice": voice.id,
+                        "response_format": "wav"}
+                resp = self.http.post(f"{self.url}/v1/audio/speech", json=body, timeout=self.timeout())
+                request = {"backend": backend, **body}
+            else:
+                if not voice.ref_audio or not voice.ref_audio.exists():
+                    raise TTSError(f"音色 {voice.id} 没有参考音频")
+                files = {"reference": ("reference.wav", voice.ref_audio.read_bytes(), "audio/wav")}
+                data = {"text": text, "reference_text": voice.ref_text, "params": json.dumps(params)}
+                resp = self.http.post(f"{self.url}/generate", data=data, files=files, timeout=self.timeout())
+                request = {"backend": backend, "text": text, "params": params}
+        except httpx.HTTPError as e:
+            raise TTSError(f"fish_s2 服务连接失败（{self.url}）：{e}") from e
+        if resp.status_code >= 400:
+            raise TTSError(f"fish_s2 合成失败（HTTP {resp.status_code}）：{resp.text[:300]}")
+        x, sr = decode_audio(resp.content, resp.headers.get("content-type", ""),
+                             pcm_sr=int(resp.headers.get("x-audio-sample-rate") or self.options.get("sample_rate", 44100)))
+        return SegmentAudio(x, sr, int((time.perf_counter() - t0) * 1000), request=request,
+                            dropped=common_dropped(seg, self.caps))
+
+
+class QwenCloudAdapter(EngineAdapter):
+    """千问云端 TTS（qwen3-tts-flash，开发与对照用）：预设音色 + instructions（模型支持时）。"""
+
+    @property
+    def caps(self) -> EngineCaps:  # type: ignore[override]
+        return EngineCaps(style="instruct" if self.options.get("instructions", True) else "none", voice_kind="preset")
+
+    def synthesize_segment(self, seg, voice, binding):
+        s = self.settings
+        if not s or not s.dashscope_api_key:
+            raise TTSError("未配置 DASHSCOPE_API_KEY，无法使用千问云端 TTS。")
+        model = self.options.get("model") or s.qwen_tts_model
+        inp = {"text": seg.text, "voice": voice.preset}
+        if self.caps.style == "instruct":
+            inp.update(instructions=zh_style(seg, binding.base_style), optimize_instructions=True)
+        url = f"{s.dashscope_http_api_url.rstrip('/')}/services/aigc/multimodal-generation/generation"
+        t0 = time.perf_counter()
+        try:
+            resp = self.http.post(url, json={"model": model, "input": inp}, timeout=min(self.timeout(), 60),
+                                  headers={"Authorization": f"Bearer {s.dashscope_api_key}"})
+            data = resp.json() if resp.headers.get("content-type", "").startswith("application/json") else {}
+            if resp.status_code >= 400:
+                raise TTSError(f"千问云端 TTS 调用失败（HTTP {resp.status_code}）：{data.get('code', '')} "
+                               f"{data.get('message', resp.text[:200])}")
+            audio_url = ((data.get("output") or {}).get("audio") or {}).get("url")
+            if not audio_url:
+                raise TTSError(f"千问云端 TTS 没有返回音频：{str(data)[:300]}")
+            content = self.http.get(audio_url, timeout=min(self.timeout(), 60)).content
+        except httpx.HTTPError as e:
+            raise TTSError(f"千问云端 TTS 网络错误：{e}") from e
+        x, sr = decode_audio(content)
+        return SegmentAudio(x, sr, int((time.perf_counter() - t0) * 1000), request={"model": model, **inp},
+                            dropped=common_dropped(seg, self.caps))
+
+
+ADAPTERS = {"qwen3_tts": Qwen3TTSAdapter, "indextts": IndexTTSAdapter, "voxcpm": VoxCPMAdapter,
+            "fish": FishS2Adapter, "qwen_cloud": QwenCloudAdapter, "generic": GenericAdapter}

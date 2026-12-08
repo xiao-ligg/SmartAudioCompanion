@@ -1,0 +1,36 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>TTS 盲听评测 · 高情商角色扮演助手</title>
+  <link rel="stylesheet" href="css/style.css">
+  <script type="module" src="js/listen.js"></script>
+</head>
+<body>
+<header class="topbar">
+  <div class="brand">高情商角色扮演助手</div>
+  <div class="status"></div>
+  <nav><a href="index.html">角色实例</a><a href="replay.html">回放与对比</a><a href="listen.html" class="active">盲听评测</a></nav>
+</header>
+
+<main class="listen">
+  <div class="home-head">
+    <div>
+      <h2>TTS 盲听评测</h2>
+      <p class="muted small">同一句台词、同一份配音脚本，由不同引擎（或不同配音导演）合成。样本顺序对每位评分人单独打乱，标为 A/B/C……，
+        评完之前看不到是哪个引擎。每个样本按五项打 1–5 分，并为每句选出最好的一个。比较由 <code>scripts/tts_compare.py</code> 生成。</p>
+    </div>
+  </div>
+  <div class="home-filters">
+    <select id="cmp-select"></select>
+    <input id="rater" placeholder="评分人（例如：组员甲）" maxlength="40">
+    <button class="btn primary" id="btn-load">开始</button>
+    <label class="check small"><input type="checkbox" id="reveal"> 揭晓引擎与客观指标（评完再勾）</label>
+  </div>
+  <div id="listen-items"></div>
+</main>
+
+<div id="toast" class="toast hidden"></div>
+</body>
+</html>
