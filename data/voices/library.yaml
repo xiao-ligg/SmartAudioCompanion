@@ -58,8 +58,8 @@ voices:
     ref_audio: refs/little_ma.wav
     source: voice_design
   - id: xiaoying
-    name: 小映 · 活泼女声
-    description: 富有感情的少年女声，语气深情的中高音，标准普通话，语速中等
-    ref_text: 北国风光，千里冰封，万里雪飘。望长城内外，惟余莽莽；大河上下，顿失滔滔。
+    name: 小映 · 细腻女声
+    description: 富有感情的少年女声，语气深情的中音，标准普通话，语速中等
+    ref_text: 这座城市与我紧紧相连，就仿佛我的过往，当下和未来都紧紧地和大海缠绕在一起。每年夏天我都会去爬莲花山，它临海而立，站在山顶，辽阔的海面与跨海大桥尽收眼底，内心格外安宁。
     ref_audio: refs/xiaoying.wav
     source: voice_design
