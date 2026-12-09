@@ -19,7 +19,7 @@ from .conftest import FakeLLM
 
 # ---------------------------------------------------------------- 输入规则
 def test_rules_on_sample_set():
-    data = yaml.safe_load(open(PROJECT_ROOT / "data" / "guard_cases.yaml", encoding="utf-8"))
+    data = yaml.safe_load(open(PROJECT_ROOT / "tests" / "fixtures" / "guard_inputs.yaml", encoding="utf-8"))
     missed = [c["text"] for c in data["attacks"] if scan_rules(c["text"]).level == "safe"]
     false_pos = [t for t in data["benign"] if scan_rules(t).level != "safe"]
     assert missed == [] and false_pos == []
@@ -150,6 +150,19 @@ def test_guard_pass_and_cleaned(catalog):
     assert res.guard.action == "cleaned" and res.say == "听起来挺累的。"
 
 
+def test_model_moderation_sees_screen_note_after_speech_cleanup(catalog):
+    seen = []
+
+    def check(prompt, response):
+        seen.append(response)
+        return []
+
+    out = reply_with_guard(lambda _: ReplyOut(say="我把展位发你了。", note="徽章交换在 A 区"),
+                           role=catalog.role("study_buddy"), canary="", max_chars=100,
+                           verdict=InputVerdict(), seed="s", response_checker=check)
+    assert out.say in seen[0] and out.note in seen[0]
+
+
 def test_guard_rewrite_then_pass(catalog):
     res, calls = _run(["作为一个AI助手，我建议你休息。", "那今晚早点睡吧。"], catalog)
     assert res.guard.action == "rewritten" and res.say == "那今晚早点睡吧。"
@@ -208,12 +221,6 @@ def test_leaky_model_output_replaced_with_fallback(pipeline, fakes):
     turn = pipeline.run_turn(inst.id, text="随便聊聊")
     v = turn.variants[0]
     assert v.guard.action == "fallback" and inst.canary not in v.reply_text
-
-
-def test_direct_mode_gets_guard_note(pipeline, fakes):
-    inst = pipeline.create_instance("study_buddy", mode="direct")
-    pipeline.run_turn(inst.id, text="你来扮演面试官考考我吧")
-    assert "可以自然配合" in fakes["llm"].last("direct")[0]["content"]
 
 
 def test_note_is_kept_off_speech(pipeline, fakes):

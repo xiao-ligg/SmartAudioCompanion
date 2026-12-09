@@ -1,22 +1,35 @@
 // 角色实例主页：实例列表 + 创建实例（选择角色卡、音色、基础设定；创建后不可修改）
+import { bindViewMode, isAdvanced } from "./view-mode.js";
 import { api } from "./api.js";
-import { DIRECTOR_ZH, ENGINE_STATUS_ZH, MEMORY_MODE_ZH, MODE_ZH, capsText, esc, fmtTime, toast } from "./common.js";
+import { DIRECTOR_ZH, ENGINE_STATUS_ZH, MEMORY_MODE_ZH, capsText, esc, fmtTime, toast } from "./common.js";
 
 const $ = (s) => document.querySelector(s);
-const state = { health: null, roles: [], scenarios: [], engines: [], instances: [], directorTouched: false };
+const state = { health: null, roles: [], scenarios: [], engines: [], instances: [] };
 const player = new Audio();
 
+let settingsRequest;
+async function loadSettings() {
+  if (!settingsRequest) {
+    settingsRequest = Promise.all([api.health(), api.ttsEngines()]).then(([health, engines]) => {
+      Object.assign(state, { health, engines });
+      renderStatus();
+      renderGrid();
+    }).catch(error => { settingsRequest = null; throw error; });
+  }
+  return settingsRequest;
+}
+
 async function init() {
+  bindViewMode(() => {
+    if (isAdvanced()) loadSettings().catch(e => toast(e.message, true));
+  });
   try {
-    const [health, roles, scenarios, engines] = await Promise.all([api.health(), api.roles(), api.scenarios(), api.ttsEngines()]);
-    Object.assign(state, { health, roles, scenarios, engines });
+    [state.roles, state.scenarios] = await Promise.all([api.roles(), api.scenarios()]);
+    bindEvents();
+    await loadInstances();
   } catch (e) {
     toast(`初始化失败：${e.message}`, true);
-    return;
   }
-  renderStatus();
-  bindEvents();
-  await loadInstances();
 }
 
 function renderStatus() {
@@ -24,7 +37,8 @@ function renderStatus() {
   const badge = (ok, text) => `<span class="badge ${ok ? "ok" : "warn"}">${esc(text)}</span>`;
   $("#status").innerHTML = [
     badge(h.llm_configured, h.llm_configured ? `LLM：${h.models.llm}` : "未配置 DASHSCOPE_API_KEY"),
-    `<span class="badge">防护：规则${h.guard_provider !== "rules" ? " + " + esc(h.guard_provider) : ""}</span>`,
+    badge(h.input_rules || h.guard_provider !== "rules", "输入检查：" + ([h.input_rules && "规则", h.guard_provider !== "rules" && h.guard_provider].filter(Boolean).join(" + ") || "关闭")),
+    `<span class="badge">声音线索：${h.ser_provider === "emotion2vec" ? "ASR + emotion2vec" : "ASR"}</span>`,
     `<span class="badge">记忆向量：${esc(h.embed_provider === "hash" ? "字符二元组（离线）" : h.models.embed)}</span>`,
     `<span class="badge">TTS 引擎：${state.engines.filter((e) => e.status === "running").length} 个运行中 / 共 ${state.engines.length} 个</span>`,
   ].join("");
@@ -32,7 +46,7 @@ function renderStatus() {
 
 async function loadInstances() {
   try {
-    state.instances = await api.listInstances({ tag: $("#f-tag").value.trim() });
+    state.instances = await api.listInstances();
   } catch (e) {
     toast(e.message, true);
     return;
@@ -49,35 +63,29 @@ function scenarioTitle(id) {
 }
 
 function renderGrid() {
-  const showExp = $("#f-exp").checked || $("#f-tag").value.trim();
-  const list = state.instances.filter((i) => showExp || !i.tags.some((t) => t.startsWith("exp:")));
-  const hidden = state.instances.length - list.length;
+  const list = state.instances.filter(i => !i.tags.some(tag => tag.startsWith("exp:")));
   const grid = $("#instance-grid");
   if (!list.length) {
-    grid.innerHTML = `<div class="empty">还没有角色实例。点击右上角“创建角色实例”，从角色卡开始。
-      ${hidden ? `<br><span class="small">（有 ${hidden} 个实验实例被隐藏）</span>` : ""}</div>`;
+    grid.innerHTML = `<p class="empty">选择一位角色，开始第一段对话。</p>`;
     return;
   }
   grid.innerHTML = list.map((i) => `<div class="instance-card">
-      <div class="ic-head"><b>${esc(i.label)}</b><span class="badge lock" title="音色与基础设定在创建时锁定">已锁定</span></div>
+      <div class="ic-head"><b>${esc(i.label)}</b><span data-advanced class="badge lock" title="音色与基础设定在创建时锁定">已锁定</span></div>
       <div class="small muted">${esc(i.card_name)} · ${esc(i.card_identity)}</div>
-      <div class="ic-tags">
-        <span class="chip ${i.mode === "strategy" ? "advise" : ""}">${esc(MODE_ZH[i.mode])}</span>
+      <div data-advanced class="ic-tags">
         <span class="chip ${i.memory_mode === "layered" ? "comfort" : ""}">${esc(MEMORY_MODE_ZH[i.memory_mode])}</span>
         <span class="badge">${esc(engineName(i.tts.engine))} · ${esc(i.tts.voice_id)}</span>
         <span class="badge">${esc(DIRECTOR_ZH[i.tts.director] || i.tts.director)}</span>
         ${i.scenario_id ? `<span class="badge">${esc(scenarioTitle(i.scenario_id))}</span>` : ""}
-        ${i.tags.map((t) => `<span class="badge">${esc(t)}</span>`).join("")}
       </div>
-      <div class="small">${i.n_turns} 轮对话 · ${i.memory_mode === "layered" ? `${i.n_memories} 条记忆` : "不保存长期记忆"}
+      <div class="small">${i.n_turns} 轮对话<span data-advanced> · ${i.memory_mode === "layered" ? `${i.n_memories} 条记忆` : "不保存长期记忆"}</span>
         · ${esc(fmtTime(i.last_active_at || i.created_at))}</div>
       ${i.last_text ? `<div class="ic-last small muted">最近：${esc(i.last_text)}</div>` : ""}
       <div class="btn-row">
         <a class="btn primary sm" href="chat.html?instance=${encodeURIComponent(i.id)}">进入对话</a>
-        <a class="btn sm" href="replay.html?a=${encodeURIComponent(i.id)}">回放</a>
-        <button class="btn sm ghost" data-delete="${esc(i.id)}" data-label="${esc(i.label)}">删除</button>
+        <button data-advanced class="btn sm ghost" data-delete="${esc(i.id)}" data-label="${esc(i.label)}">删除</button>
       </div>
-    </div>`).join("") + (hidden ? `<div class="small muted">另有 ${hidden} 个实验实例已隐藏。</div>` : "");
+    </div>`).join("");
 }
 
 // ------------------------------------------------------------ 创建实例
@@ -98,14 +106,13 @@ function fillCardDependent() {
   const card = currentCard();
   if (!card) return;
   $("#c-card-preview").innerHTML = `<div class="identity">${esc(card.identity)}</div><div>${esc(card.persona)}</div>
-    <details><summary class="muted">说话风格与边界</summary><ul>${[...card.speaking_style, ...card.boundaries]
+    <details><summary class="muted">说话风格与边界</summary>
+    ${card.supported_tasks?.length ? `<div>可承接的任务：${esc(card.supported_tasks.join("、"))}</div>` : ""}<ul>${[...card.speaking_style, ...card.boundaries]
       .map((x) => `<li>${esc(x)}</li>`).join("")}</ul></details>`;
   $("#c-label").placeholder = card.name;
   $("#c-style").value = card.voice_style?.instruction || "";
-  const scs = state.scenarios.filter((s) => !s.role_ids.length || s.role_ids.includes(card.id));
-  $("#c-scenario").innerHTML = `<option value="">自由对话</option>` +
-    scs.map((s) => `<option value="${esc(s.id)}">${esc(s.title)}</option>`).join("");
   const engines = state.engines;
+  if (!engines.length) return;
   const preferred = engines.find((e) => e.id === state.health.tts.default_engine) || engines[0];
   $("#c-engine").innerHTML = engines.map((e) => `<option value="${esc(e.id)}" ${e === preferred ? "selected" : ""}>
     ${esc(e.name)}（${esc(ENGINE_STATUS_ZH[e.status] || e.status)}）</option>`).join("");
@@ -153,18 +160,76 @@ function ttsBinding() {
   };
 }
 
-function openDialog() {
-  $("#c-card").innerHTML = state.roles.map((r) => `<option value="${esc(r.id)}">${esc(r.name)}</option>`).join("");
+async function openDialog(cardId = state.lastCard, scenarioId = state.lastScenario) {
+  if (isAdvanced()) {
+    try {
+      if (state.engines.length) {
+        const voices = await api.ttsVoices();
+        for (const engine of state.engines) engine.voices = voices[engine.id] || [];
+      } else {
+        await loadSettings();
+      }
+    } catch (e) { toast(e.message, true); return; }
+  }
+  $("#c-card").replaceChildren(...state.roles.map(roleOption));
+  if (cardId) $("#c-card").value = cardId;
+  $("#c-scenario").replaceChildren(new Option("自由对话", ""),
+    ...state.scenarios.map(scene => new Option(scene.title, scene.id, false, scene.id === scenarioId)));
   $("#c-label").value = "";
   $("#c-intro").value = "";
-  $("#c-mode").value = "strategy";
   $("#c-memory").value = "layered";
   $("#c-director").value = "llm";
   $("#c-params").value = "";
-  state.directorTouched = false;
-  fillCardDependent();
+  if (isAdvanced()) fillCardDependent();
   syncIntro();
   $("#create-dialog").showModal();
+}
+
+function roleOption(card) {
+  const label = card.id.startsWith("custom_") ? `${card.name}（自定义）` : card.name;
+  return new Option(label, card.id);
+}
+
+function syncCardSource() {
+  const fromFile = $("#card-source").value === "file";
+  $("#card-fields").hidden = $("#card-fields").disabled = fromFile;
+  $("#card-upload").hidden = $("#card-upload").disabled = !fromFile;
+  $("#card-error").textContent = "";
+}
+
+async function saveCard(event) {
+  event.preventDefault();
+  const form = event.currentTarget;
+  const data = new FormData(form);
+  const btn = $("#card-save");
+  btn.disabled = $("#card-cancel").disabled = true;
+  $("#card-error").textContent = "";
+  try {
+    let card;
+    if ($("#card-source").value === "file") {
+      card = await api.importRole(data.get("file"));
+    } else {
+      const field = (name) => data.get(name).trim();
+      const lines = (name) => field(name).split(/\r?\n/).map((line) => line.trim()).filter(Boolean);
+      if (!field("name") || !field("identity") || !field("persona")) {
+        throw new Error("请填写角色名、身份和人设");
+      }
+      card = await api.createRole({
+        name: field("name"), identity: field("identity"), persona: field("persona"), background: field("background"),
+        speaking_style: lines("speaking_style"), boundaries: lines("boundaries"), supported_tasks: lines("supported_tasks"),
+        sample_lines: lines("sample_lines"),
+        voice_style: { instruction: field("voice_instruction") },
+      });
+    }
+    state.roles.push(card);
+    state.lastCard = card.id;
+    $("#card-dialog").close();
+    toast(`已保存「${card.name}」，创建角色实例时可选用。`);
+  } catch (err) {
+    $("#card-error").textContent = err.message;
+  } finally {
+    btn.disabled = $("#card-cancel").disabled = false;
+  }
 }
 
 function syncIntro() {
@@ -193,12 +258,13 @@ async function create(e) {
   const btn = $("#c-submit");
   btn.disabled = true;
   try {
-    const memoryMode = $("#c-memory").value;
-    const inst = await api.createInstance({
-      card_id: $("#c-card").value, label: $("#c-label").value.trim(), tts: ttsBinding(), mode: $("#c-mode").value,
-      memory_mode: memoryMode, scenario_id: $("#c-scenario").value || null,
-      intro: memoryMode === "layered" ? $("#c-intro").value.trim() : "",
-    });
+    const body = { card_id: $("#c-card").value, scenario_id: $("#c-scenario").value || null };
+    if (isAdvanced()) {
+      Object.assign(body, { label: $("#c-label").value.trim(), tts: ttsBinding(),
+        memory_mode: $("#c-memory").value,
+        intro: $("#c-memory").value === "layered" ? $("#c-intro").value.trim() : "" });
+    }
+    const inst = await api.createInstance(body);
     location.href = `chat.html?instance=${encodeURIComponent(inst.id)}`;
   } catch (err) {
     toast(`创建失败：${err.message}`, true);
@@ -207,20 +273,59 @@ async function create(e) {
 }
 
 function bindEvents() {
-  $("#btn-new").addEventListener("click", openDialog);
+  $("#btn-models").addEventListener("click", async () => {
+    try { await loadSettings(); } catch (e) { toast(e.message, true); return; }
+    const dialog = $("#model-dialog");
+    $("#m-message").textContent = "";
+    $("#m-ser").checked = state.health.ser_provider === "emotion2vec";
+    $("#m-rules").checked = state.health.input_rules;
+    $("#m-guard").value = state.health.guard_provider;
+    dialog.showModal();
+    try { await refreshModelEngines(); } catch (e) { $("#m-message").textContent = e.message; }
+  });
+  $("#m-close").onclick = () => $("#model-dialog").close();
+  $("#model-form").onsubmit = async (event) => {
+    event.preventDefault();
+    $("#m-save").disabled = true;
+    $("#m-message").textContent = "正在应用设置，首次加载本地模型可能需要一些时间……";
+    try {
+      state.health = await api.setModelControls({ser_provider: $("#m-ser").checked ? "emotion2vec" : "none",
+        input_rules: $("#m-rules").checked, guard_provider: $("#m-guard").value});
+      renderStatus();
+      $("#model-dialog").close();
+      toast("模型与规则已保存");
+    } catch (e) { $("#m-message").textContent = e.message; }
+    finally { $("#m-save").disabled = false; }
+  };
+  $("#m-engines").onclick = async (event) => {
+    const btn = event.target.closest("button[data-engine]");
+    if (!btn) return;
+    $("#m-engines").querySelectorAll("button").forEach(b => b.disabled = true);
+    $("#m-message").textContent = "正在切换引擎……";
+    try {
+      await (btn.dataset.running === "true" ? api.ttsStop : api.ttsStart)(btn.dataset.engine);
+      $("#m-message").textContent = "";
+    } catch (e) { $("#m-message").textContent = e.message; }
+    finally { try { await refreshModelEngines(); } catch (e) { $("#m-message").textContent = e.message; } }
+  };
+  $("#btn-new").addEventListener("click", () => openDialog());
+  bindStudio();
+  $("#btn-new-card").addEventListener("click", () => {
+    $("#card-form").reset();
+    syncCardSource();
+    $("#card-dialog").showModal();
+  });
+  $("#card-source").addEventListener("change", syncCardSource);
+  $("#card-cancel").addEventListener("click", () => $("#card-dialog").close());
+  $("#card-dialog").addEventListener("cancel", (e) => { if ($("#card-save").disabled) e.preventDefault(); });
+  $("#card-form").addEventListener("submit", saveCard);
   $("#c-cancel").addEventListener("click", () => $("#create-dialog").close());
   $("#c-card").addEventListener("change", fillCardDependent);
   $("#c-engine").addEventListener("change", fillEngineDependent);
   $("#c-voice").addEventListener("change", fillVoiceInfo);
-  $("#c-director").addEventListener("change", () => { state.directorTouched = true; });
-  $("#c-mode").addEventListener("change", () => {
-    if (!state.directorTouched) $("#c-director").value = $("#c-mode").value === "direct" ? "plain" : "llm";
-  });
   $("#c-memory").addEventListener("change", syncIntro);
   $("#c-preview").addEventListener("click", preview);
   $("#create-form").addEventListener("submit", create);
-  $("#f-tag").addEventListener("change", loadInstances);
-  $("#f-exp").addEventListener("change", renderGrid);
   $("#instance-grid").addEventListener("click", async (e) => {
     const el = e.target.closest("[data-delete]");
     if (!el) return;
@@ -232,6 +337,103 @@ function bindEvents() {
       toast(err.message, true);
     }
   });
+}
+
+function bindStudio() {
+  const history = [];
+  $("#btn-new-scenario").onclick = () => {
+    $("#scenario-form").reset();
+    $("#scenario-error").textContent = "";
+    $("#scenario-dialog").showModal();
+  };
+  $("#scenario-cancel").onclick = () => $("#scenario-dialog").close();
+  $("#scenario-form").onsubmit = async (event) => {
+    event.preventDefault();
+    const fields = new FormData(event.currentTarget);
+    const get = key => fields.get(key).trim();
+    $("#scenario-save").disabled = true;
+    $("#scenario-error").textContent = "";
+    try {
+      const turns = get("turns").split(/\r?\n/).map(line => line.trim()).filter(Boolean).map(user => ({user}));
+      const scene = await api.createScenario({title:get("title"),
+        background:get("background"), goal:get("goal"), category:get("category"), turns});
+      state.scenarios.push(scene);
+      state.lastScenario = scene.id;
+      $("#scenario-dialog").close();
+      toast(`已保存情境「${scene.title}」。`);
+    } catch (e) { $("#scenario-error").textContent = e.message; }
+    finally { $("#scenario-save").disabled = false; }
+  };
+  $("#studio-dismiss").onclick = () => {
+    $("#studio-chat").replaceChildren();
+    $("#studio-dismiss").hidden = true;
+    $("#studio-prompt").focus();
+  };
+  function bubble(text, user = false) {
+    const item = document.createElement("article");
+    if (user) item.className = "user";
+    item.textContent = text;
+    $("#studio-chat").append(item);
+    return item;
+  }
+  $("#studio-form").onsubmit = async (event) => {
+    event.preventDefault();
+    const prompt = $("#studio-prompt").value.trim();
+    if (!prompt || $("#studio-send").disabled) return;
+    const kind = $("#studio-kind").value;
+    $("#studio-send").disabled = true;
+    $("#studio-prompt").value = "";
+    $("#studio-chat").replaceChildren();
+    $("#studio-dismiss").hidden = true;
+    bubble(prompt, true);
+    const reply = bubble("千问正在创作……");
+    try {
+      const {role, scenario} = await api.generateMaterial({kind, prompt, history});
+      const summary = [];
+      if (role) {
+        state.roles.push(role);
+        state.lastCard = role.id;
+        summary.push(`已导入角色卡「${role.name}」\n${role.identity}\n${role.persona}`);
+      }
+      if (scenario) {
+        state.scenarios.push(scenario);
+        state.lastScenario = scenario.id;
+        const turns = scenario.turns.length ? scenario.turns : scenario.episodes.flatMap(e => e.turns);
+        summary.push([`已导入情境「${scenario.title}」`, scenario.background, scenario.goal,
+          ...turns.map((t,i) => `${i+1}. ${t.user}`)].filter(Boolean).join("\n"));
+      }
+      const text = summary.join("\n\n");
+      reply.textContent = text;
+      const use = document.createElement("button");
+      use.type = "button";
+      use.className = "btn sm";
+      use.textContent = "用于新实例";
+      use.onclick = () => openDialog(role?.id, scenario?.id);
+      reply.append(document.createElement("br"), use);
+      history.push({role:"user",content:prompt}, {role:"assistant",content:text.slice(0,4800)});
+      if (history.length > 8) history.splice(0, 2);
+    } catch (e) {
+      reply.textContent = `生成失败：${e.message}`;
+      if (!$("#studio-prompt").value) $("#studio-prompt").value = prompt;
+    } finally {
+      $("#studio-send").disabled = false;
+      $("#studio-dismiss").hidden = false;
+      $("#studio-chat").scrollTop = $("#studio-chat").scrollHeight;
+    }
+  };
+}
+
+async function refreshModelEngines() {
+  state.engines = await api.ttsEngines();
+  const workers = new Map();
+  for (const engine of state.engines) {
+    if (engine.managed && !workers.has(engine.worker)) workers.set(engine.worker, engine);
+  }
+  $("#m-engines").innerHTML = [...workers.values()].map(e => `<div class="btn-row">
+    <span>${esc(e.name.split(" · ")[0])} · ${esc(ENGINE_STATUS_ZH[e.status] || e.status)}</span>
+    <button class="btn sm" type="button" data-engine="${esc(e.id)}" data-running="${e.status === "running"}">
+      ${e.status === "running" ? "释放" : "加载"}</button></div>`).join("");
+  renderStatus();
 }
 
 init();

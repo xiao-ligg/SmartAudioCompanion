@@ -14,18 +14,31 @@ async function request(method, url, body, isForm = false) {
   const data = type.includes("application/json") ? await res.json() : await res.text();
   if (!res.ok) {
     const msg = (data && data.detail) ? (typeof data.detail === "string" ? data.detail : JSON.stringify(data.detail)) : `HTTP ${res.status}`;
-    throw new Error(msg);
+    const error = new Error(msg);
+    error.status = res.status;
+    throw error;
   }
   return data;
 }
 
 export const api = {
   health: () => request("GET", "/api/health"),
+  setModelControls: (body) => request("PUT", "/api/model-controls", body),
+  ttsStop: (id) => request("POST", `/api/tts/engines/${encodeURIComponent(id)}/stop`),
   roles: () => request("GET", "/api/roles"),
+  createRole: (card) => request("POST", "/api/roles", card),
+  importRole: (file) => {
+    const body = new FormData();
+    body.append("file", file);
+    return request("POST", "/api/roles/import", body, true);
+  },
   scenarios: () => request("GET", "/api/scenarios"),
+  createScenario: (body) => request("POST", "/api/scenarios", body),
+  generateMaterial: (body) => request("POST", "/api/studio/generate", body),
   strategies: () => request("GET", "/api/strategies"),
   intents: () => request("GET", "/api/intents"),
   ttsEngines: (includeDev) => request("GET", "/api/tts/engines" + (includeDev ? "?include_dev=true" : "")),
+  ttsVoices: () => request("GET", "/api/tts/voices"),
   ttsStart: (engineId) => request("POST", `/api/tts/engines/${engineId}/start`),
   ttsPreview: (body) => request("POST", "/api/tts/preview", body),
   script: (variantId) => request("GET", `/api/variants/${variantId}/script`),
@@ -40,18 +53,15 @@ export const api = {
   deleteInstance: (id) => request("DELETE", `/api/instances/${id}`),
   exportUrl: (id) => `/api/instances/${id}/export`,
 
-  postTurn: (instanceId, { text, audio, mode, scenarioTurn }) => {
+  postTurn: (instanceId, { text, audio }) => {
     const form = new FormData();
     if (text) form.append("text", text);
-    if (mode) form.append("mode", mode);
-    if (scenarioTurn !== undefined && scenarioTurn !== null) form.append("scenario_turn", String(scenarioTurn));
     if (audio) form.append("audio", audio, "speech.wav");
     return request("POST", `/api/instances/${instanceId}/turns`, form, true);
   },
   regenerate: (turnId, overrides) => request("POST", `/api/turns/${turnId}/regenerate`, overrides),
   selectVariant: (turnId, variantId) => request("POST", `/api/turns/${turnId}/select`, { variant_id: variantId }),
   speech: (variantId, script) => request("POST", `/api/variants/${variantId}/speech`, { script: script || null }),
-  rate: (variantId, scores, notes) => request("POST", `/api/variants/${variantId}/rating`, { scores, notes }),
 
   memory: (instanceId) => request("GET", `/api/instances/${instanceId}/memory`),
   memoryLog: (instanceId) => request("GET", `/api/instances/${instanceId}/memory/log`),
@@ -59,10 +69,4 @@ export const api = {
   consolidateMemory: (instanceId) => request("POST", `/api/instances/${instanceId}/memory/consolidate`),
   patchMemory: (memoryId, body) => request("PATCH", `/api/memories/${memoryId}`, body),
   deleteMemory: (memoryId) => request("DELETE", `/api/memories/${memoryId}`),
-
-  comparisons: () => request("GET", "/api/tts/comparisons"),
-  comparison: (id, { reveal = false, rater = "" } = {}) =>
-    request("GET", `/api/tts/comparisons/${id}?reveal=${reveal}&rater=${encodeURIComponent(rater)}`),
-  listenRate: (sampleId, body) => request("POST", `/api/tts/samples/${sampleId}/rating`, body),
-  listenRatings: (id) => request("GET", `/api/tts/comparisons/${id}/ratings`),
 };

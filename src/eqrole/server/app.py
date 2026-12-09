@@ -18,7 +18,7 @@ from fastapi.staticfiles import StaticFiles
 from ..agent.pipeline import Pipeline, PipelineError
 from ..cards import Catalog, CatalogError
 from ..config import Settings, get_settings
-from ..llm.client import LLMError
+from ..llm.client import LLMError, LLMUnavailable
 from ..speech.base import SpeechError
 from ..store import NotFound, Store
 from .routes import router
@@ -39,7 +39,7 @@ def create_app(pipeline: Optional[Pipeline] = None) -> FastAPI:
         if pipeline._tts is not None:  # 主程序退出时停止它启动的 TTS worker，释放显存
             pipeline.tts.supervisor.stop_all()
 
-    app = FastAPI(title="高情商角色扮演助手", version="0.3.0", lifespan=lifespan)
+    app = FastAPI(title="语音陪伴助手", version="0.3.0", lifespan=lifespan)
     app.state.pipeline = pipeline
     if pipeline.settings.ser_provider != "none" or pipeline.settings.guard_provider == "qwen3guard":
         threading.Thread(target=pipeline.warmup, name="model-warmup", daemon=True).start()
@@ -62,6 +62,10 @@ def create_app(pipeline: Optional[Pipeline] = None) -> FastAPI:
     @app.exception_handler(PipelineError)
     async def _pipeline(_: Request, e: PipelineError):
         return _err(400, str(e))
+
+    @app.exception_handler(LLMUnavailable)
+    async def _unavailable(_: Request, e: LLMUnavailable):
+        return _err(503, str(e))
 
     @app.exception_handler(LLMError)
     async def _llm(_: Request, e: LLMError):

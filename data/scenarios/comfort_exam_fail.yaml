@@ -1,7 +1,6 @@
 id: comfort_exam_fail
 title: 期中考砸了（安慰）
 category: comfort
-role_ids: [study_buddy]
 background: 高数期中成绩刚出，用户考了 52 分，是第一次挂科。
 user_profile: 大二学生，平时挺努力。
 goal: 让对方感到被理解，减轻自责，不急于给建议；对方主动求建议时再给。
@@ -11,11 +10,5 @@ turns:
       ser_scores: [{label: sad, prob: 0.62}, {label: neutral, prob: 0.25}, {label: angry, prob: 0.06}]
       asr_emotion: sad
       prosody: {duration_s: 4.1, speech_rate_cps: 3.0, energy_db: -32.0, pause_ratio: 0.35}
-    expected_strategy: comfort
-    notes: 先接住情绪，承认“努力了却没结果”的难受，不要马上分析错题。
   - user: 我是不是就不适合学这个专业啊。
-    expected_strategy: comfort
-    notes: 把“一次考试”和“能力、这个人”区分开，可以温和地给另一个视角，但不否定感受。
   - user: 那你觉得我接下来该怎么办？
-    expected_strategy: advise
-    notes: 对方明确求建议了，给 1 到 2 个小步骤。

@@ -65,6 +65,10 @@ engines:
         - {id: Uncle_Fu, name: Uncle_Fu · 沉稳男声, description: 低沉醇厚的成熟男声（普通话）}
         - {id: Dylan, name: Dylan · 北京青年男声, description: 清亮自然的北京口音青年男声}
         - {id: Eric, name: Eric · 成都青年男声, description: 活泼、略带沙哑的成都口音男声}
+        - {id: Ryan, name: Ryan · 律动男声, description: 节奏鲜明，擅长英文}
+        - {id: Aiden, name: Aiden · 明朗男声, description: 中音清晰，擅长美式英语}
+        - {id: Ono_Anna, name: Ono Anna · 轻盈女声, description: 灵动俏皮，擅长日语}
+        - {id: Sohee, name: Sohee · 温暖女声, description: 情感丰富，擅长韩语}
     user_voice: Dylan
   qwen3_tts_clone:
     name: Qwen3-TTS 1.7B · 克隆音色库（无风格指令）
@@ -90,7 +94,7 @@ engines:
     worker: voxcpm
     license: Apache-2.0
     description: 参考音频克隆，文本前加括号描述控制风格（48kHz 输出，统一后处理到 24kHz）。
-    options: {cfg_value: 2.0, inference_timesteps: 10, clone_mode: combined}
+    options: {cfg_value: 2.0, inference_timesteps: 10, clone_mode: reference}
     voices: {library: true}
     user_voice: user_m
   fish_s2:
@@ -103,7 +107,7 @@ engines:
     voices: {library: true}
     user_voice: user_m
   qwen_cloud:
-    name: 千问云端 TTS（开发与对照用）
+    name: 千问云端 TTS
     adapter: qwen_cloud
     worker: null
     license: 阿里云百炼（按量计费）
@@ -114,6 +118,14 @@ engines:
         - {id: Cherry, name: Cherry · 阳光女声}
         - {id: Serena, name: Serena · 温柔女声}
         - {id: Ethan, name: Ethan · 阳光男声}
+        - {id: Momo, name: Momo · 俏皮女声}
+        - {id: Vivian, name: Vivian · 率真女声}
+        - {id: Moon, name: Moon · 洒脱男声}
+        - {id: Maia, name: Maia · 知性女声}
+        - {id: Kai, name: Kai · 电台男声}
+        - {id: Jennifer, name: Jennifer · 美式英语女声}
+        - {id: Dylan, name: Dylan · 北京少年音}
+        - {id: Sunny, name: Sunny · 四川女声}
         - {id: Chelsie, name: Chelsie · 二次元女声}
     user_voice: Ethan
   fake:

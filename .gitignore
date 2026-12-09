@@ -9,14 +9,24 @@ dist/
 
 # 密钥与本地配置
 .env
+.env.*
+!.env.example
+data/tts_engines.local.yaml
 
-# 运行时数据（会话数据库、音频、评测输出）
+# 运行时数据（会话数据库、音频、对话导出）
 runtime/*
 !runtime/.gitkeep
 
 # 模型缓存
 .cache/
 models/
+*.safetensors
+*.gguf
+*.onnx
+*.ckpt
+*.pth
+*.pt
+*.bin
 
 # 编辑器
 .vscode/

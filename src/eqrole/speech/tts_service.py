@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import threading
 from collections import defaultdict
+from contextlib import nullcontext
 from typing import Optional
 
 import httpx
@@ -93,13 +94,14 @@ class TTSService:
         e = self.registry.engine(binding.engine)
         voice = self.registry.resolve_voice(e.id, binding.voice_id, require_ref=not e.dev)
         adapter = self.adapter(e.id)
-        self.ensure_engine(e.id)
         sr = self.settings.tts_output_sr
         pieces: list[np.ndarray] = []
         segs: list[SegmentRender] = []
         dropped: list[str] = []
         infer_total = 0
-        with self._locks[e.worker or e.id]:  # 每个 worker 一次只处理一个请求
+        lease = self.supervisor.lifecycle if e.worker else nullcontext()
+        with lease, self._locks[e.worker or e.id]:
+            self.ensure_engine(e.id)
             for seg in script.segments:
                 sa = adapter.synthesize_segment(seg, voice, binding)
                 x = trim_silence(to_mono(sa.samples), sa.sr)
@@ -113,8 +115,8 @@ class TTSService:
                                           native_speed=sa.native_speed, request=sa.request))
                 dropped += [d for d in sa.dropped if d not in dropped]
                 infer_total += sa.infer_ms
-        if e.worker:
-            self.supervisor.touch(e.worker)
+            if e.worker:
+                self.supervisor.touch(e.worker)
         y = peak_limit(gain_db(np.concatenate(pieces) if pieces else np.zeros(0, np.float32), binding.volume_db))
         duration = len(y) / sr
         info = RenderInfo(engine=e.id, voice_id=voice.id, sample_rate=sr, duration_s=round(duration, 3),

@@ -5,7 +5,7 @@
 ```
 say（通过输出防护的角色台词）+ 策略规划 + 感知 + 实例的 TTS 绑定
    │
-   ▼ 配音导演 director/：llm（千问结构化输出，DIRECTOR_MODEL）| rules（查表 + 按标点分段）| plain（基线）
+   ▼ 配音导演 director/：llm（千问结构化输出，DIRECTOR_MODEL）| rules（查表 + 按标点分段）| plain（整句配音）
 SpeechScript（统一中间表示，与引擎无关；每个回复版本存一份）
    │  确定性校验 director/validate.py：文字不能改；强度 ≤ 0.6；语速 0.85–1.15；停顿有上限；
    │  非语言声音只用白名单、每条最多 1 个；风格描述过滤（哭腔、尖叫、模仿真人等）
@@ -17,7 +17,7 @@ SpeechScript（统一中间表示，与引擎无关；每个回复版本存一�
 WAV（统一 24kHz）+ RenderInfo（引擎、各段时长、推理耗时、RTF、被忽略的功能）
 ```
 
-参考资源 *Interactive TTS* 的思路是：由一个模块根据语境写出“说话方式”，再交给音色固定的 TTS 合成。这里把“说话方式”做成了与引擎无关的结构化中间表示，各引擎各写一个适配器。好处有两个：切换 TTS 时不用改 Agent 的核心逻辑；同一份脚本可以交给不同引擎渲染，比较是公平的。
+参考资源 *Interactive TTS* 的思路是：由一个模块根据语境写出“说话方式”，再交给音色固定的 TTS 合成。这里把“说话方式”做成了与引擎无关的结构化中间表示，各引擎各写一个适配器。好处有两个：切换 TTS 时不用改 Agent 的核心逻辑；同一份脚本可以交给不同引擎渲染。
 
 ## 2. 中间表示 SpeechScript
 
@@ -52,15 +52,15 @@ WAV（统一 24kHz）+ RenderInfo（引擎、各段时长、推理耗时、RTF�
 | `qwen3_tts_custom` | Qwen3-TTS 1.7B CustomVoice | 9 个预设（Serena、Vivian、Uncle_Fu 等） | `instruct` = 风格 + “语气X” + 强度描述词 | 后处理 | 不支持 | Apache-2.0 |
 | `qwen3_tts_clone` | Qwen3-TTS 1.7B Base | 音色库参考音频克隆 | 不支持，会被忽略 | 后处理 | 不支持 | Apache-2.0 |
 | `indextts25` | IndexTTS-2.5 | 音色库参考音频克隆 | 8 维 `emo_vector`，按强度缩放（happy、angry、sad、afraid、disgusted、melancholic、surprised、calm） | **原生** `duration_factor = 1/语速` | 不支持 | bilibili 模型许可（商用需授权） |
-| `voxcpm2` | VoxCPM2 | 音色库参考音频克隆（同一段音频同时作为参考和续写提示） | 文本前加 `(风格，语气，强度)` 描述 | 后处理 | 不支持 | Apache-2.0 |
+| `voxcpm2` | VoxCPM2 | 音色库参考音频克隆 | 文本前加 `(风格，语气，强度)` 描述，使用 reference 模式 | 后处理 | 不支持 | Apache-2.0 |
 | `fish_s2` | Fish Audio S2 Pro（Q6 GGUF） | 音色库参考音频克隆 | 行内英文语气标签，如 `[soft caring tone]`，用固定映射表生成 | 后处理 | `[chuckle]` `[sigh]` `[inhale]` `[short pause]`；强调词用 `[emphasis]` | Fish 研究许可（**仅限非商用**） |
-| `qwen_cloud` | 千问云端 qwen3-tts-flash（开发与对照用） | 预设（Cherry 等） | `instructions`（接口接受，效果请人耳确认） | 后处理 | 不支持 | 百炼按量计费 |
+| `qwen_cloud` | 千问云端 qwen3-tts-flash | 预设（Cherry 等） | `instructions`（接口接受，效果请人耳确认） | 后处理 | 不支持 | 百炼按量计费 |
 | `fake` | 测试用假音频 | — | — | — | — | — |
 
 说明：
 - **强度描述词**：强度低于 0.2 写“情绪很淡”，0.2–0.4 写“情绪克制”，更高写“情绪适中”。指令末尾统一加上“自然，不夸张”。
 - **Fish 的语气标签**：由情绪和强度查固定表得到，强度低时加 `slightly`。不直接使用 LLM 写的自由文本，这样不同次合成之间更稳定，也不会把不可控的内容塞进标签。
-- **不做静默回退**：实例绑定了哪个引擎就只用哪个。引擎不可用时直接报错，不偷偷换成别的引擎，否则评测结果会被混淆。
+- **不做静默回退**：实例绑定了哪个引擎就只用哪个。引擎不可用时直接报错，不偷偷换成别的引擎。
 
 ## 4. 本地部署（RTX 5070 Ti 16GB）
 
@@ -74,7 +74,7 @@ WAV（统一 24kHz）+ RenderInfo（引擎、各段时长、推理耗时、RTF�
 | emotion2vec+ large | 0 | 放在 CPU（9950X）上：`SER_DEVICE=cpu` |
 | 当前 TTS（一个） | 5–8GB | Qwen3-TTS 约 5–6GB，IndexTTS-2.5 约 6GB，VoxCPM2 约 8GB，Fish S2 Q6 峰值约 7.7GB |
 
-`TTS_MAX_RESIDENT=1`（默认）：要用另一个引擎时，会先停掉当前的 TTS worker。切换后的第一句需要加载模型，耗时十几秒到一分钟。进入对话页时，前端会预先启动该实例绑定的引擎。
+`TTS_MAX_RESIDENT=1`（默认）：要用另一个引擎时，会先停掉当前的 TTS worker。切换后的第一句需要加载模型，耗时十几秒到一分钟。试听和合成语音回复时会启动实例绑定的引擎。
 
 ### 4.2 Blackwell（sm_120）注意事项
 
@@ -120,7 +120,7 @@ cd .. && mkdir -p models   # 下载 rodrigomt/s2-pro-gguf 中的 s2-pro-q6_k.ggu
 cp data/tts_engines.yaml data/tts_engines.local.yaml     # 按实际路径修改 launch.cmd
 echo "TTS_ENGINES_FILE=data/tts_engines.local.yaml" >> .env
 .venv/bin/python scripts/make_voices.py --takes 3        # 用 VoiceDesign 生成音色库参考音频，挑满意的一版
-.venv/bin/python scripts/tts_check.py --engine all --asr # 逐个检查：启动、合成、RTF、字错误率
+.venv/bin/python scripts/tts_check.py --engine all --asr # 逐个检查：启动、合成、转写
 ```
 
 使用 audio.cpp 时，还要运行 `scripts/make_voices.py --audiocpp-config runtime/audiocpp_server.json --fish-gguf <gguf 路径>`，把音色库生成成 audio.cpp 的音色预设。生成的字段请按 audio.cpp 文档核对。
@@ -136,18 +136,13 @@ echo "TTS_ENGINES_FILE=data/tts_engines.local.yaml" >> .env
 
 ## 5. 音色库与伦理
 
-- `data/voices/library.yaml` 里的参考音色默认由 **Qwen3-TTS VoiceDesign 按文字描述生成**（`scripts/make_voices.py`），完全是合成音色，不涉及任何真人的声音。所有克隆类引擎共用同一段参考音频，比较时音色条件一致。
+- 添加音色时，将参考录音保存为 PCM WAV 放进 `data/voices/refs/`，在 `data/voices/library.yaml` 的 `voices` 下填写唯一的 `id`、显示名 `name`、逐字稿 `ref_text` 和相对路径 `ref_audio`。保存后，在首页高级模式重新打开“创建角色实例”，选择克隆引擎即可选用和试听。千问云端和本地 CustomVoice 使用各自的内置预设。
+- `data/voices/library.yaml` 里的参考音色默认由 **Qwen3-TTS VoiceDesign 按文字描述生成**（`scripts/make_voices.py`），完全是合成音色，不涉及任何真人的声音。所有克隆类引擎共用同一段参考音频。
 - 也可以换成自己的录音，但必须本人同意，而且 `ref_text` 要与录音逐字一致。**不要克隆他人的声音。**
 - 风格描述会过滤“模仿某明星/主播的声音”之类的要求，见 `guard/voice.py`。
 - Fish S2 Pro 的权重只能非商用（研究许可）；IndexTTS-2.5 商用需要获得 bilibili 授权。课程项目属于非商用，但演示和发布作品时需要注明来源。
 
-## 6. 评测
-
-- **受控比较**：`scripts/tts_compare.py` 固定文字和配音脚本，只比较“怎么说出来”。可以同时比较导演模式（llm / rules / plain）。客观指标包括 RTF、实际语速、ASR 回转字错误率（`--asr`），以及 emotion2vec 识别结果（`--ser`，只作弱参考）。
-- **盲听**：打开 `/listen.html?c=<比较 id>`。每位评分人看到的样本顺序各自打乱。按自然度、情绪适切、不夸张、角色贴合、清晰度五项打 1–5 分，并为每句选出最好的一个。用 `tts_compare.py --report <id>` 汇总均值和 95% 置信区间。
-- 实例层面：`run_ab.py --engines a,b --directors llm,plain`。注意不同实例生成的文字不同，会混淆比较。
-
-## 7. 常见问题
+## 6. 常见问题
 
 | 现象 | 处理 |
 |---|---|

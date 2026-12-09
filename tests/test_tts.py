@@ -124,7 +124,8 @@ def test_indextts_vector_and_native_speed(pipeline, fakes):
 def test_voxcpm_style_prefix(pipeline, fakes):
     _render(pipeline, "voxcpm2", "xiaozhou_f")
     p = fakes["workers"].worker_payloads()[0]
-    assert p["text"].startswith("(温柔、关切") and p["prompt_text"] == "参考文本" and p["cfg_value"] == 2.0
+    assert p["text"].startswith("(温柔、关切") and p["reference_wav_path"] and p["cfg_value"] == 2.0
+    assert "prompt_text" not in p
 
 
 def test_fish_backends(pipeline, fakes):

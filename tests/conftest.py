@@ -25,6 +25,7 @@ from eqrole.store import Store
 def default_analyze_payload(primary: str = "comfort", intent: str = "seek_support", confidence: float = 0.8,
                             needs_clarification: bool = False) -> dict:
     return {
+        "task_scope": "respond",
         "perception": {
             "text_cues": ["“52 分”", "“复习了很久”"],
             "affect_hypothesis": "可能感到沮丧和自责",
@@ -45,7 +46,7 @@ def default_analyze_payload(primary: str = "comfort", intent: str = "seek_suppor
     }
 
 
-MEMORY_KINDS = ("extract", "summarize", "episode", "guard", "director")  # 后台任务，不算对话主流程
+AUXILIARY_KINDS = ("extract", "summarize", "episode", "guard", "scope_review", "edit_dialogue", "director")
 
 
 def classify(kind: str, messages) -> str:
@@ -54,7 +55,7 @@ def classify(kind: str, messages) -> str:
         return "chat"
     for marker, name in (("“配音导演”", "director"), ("感知与策略规划", "analyze"), ("“策略规划”模块", "replan"), ("记忆整理员", "extract"),
                          ("对话摘要员", "summarize"), ("情节回顾员", "episode"), ("安全审查员", "guard"),
-                         ("评审员", "judge"), ("请以这个角色的身份", "direct"), ("你正在扮演", "generate")):
+                         ("角色任务审核员", "scope_review"), ("中文口语编辑", "edit_dialogue"), ("你正在扮演", "generate")):
         if marker in system:
             return name
     return "unknown"
@@ -105,7 +106,7 @@ class FakeLLM:
             if m:
                 plan["primary"] = m.group(1)
             return plan
-        if kind in ("generate", "direct"):
+        if kind == "generate":
             return {"say": self._next_reply(), "note": self.note}
         if kind == "extract":
             ops = self.extract_ops(messages) if callable(self.extract_ops) else self.extract_ops
@@ -116,6 +117,10 @@ class FakeLLM:
             return self.episode_payload
         if kind == "guard":
             return {"level": "safe", "categories": [], "reason": ""}
+        if kind == "scope_review":
+            return {"reply_action": "接住对方的话", "scope_violation": False}
+        if kind == "edit_dialogue":
+            return json.loads(messages[1]["content"])["draft"]
         if kind == "director":
             m = re.search(r"<<<(data-[0-9a-f]+)\n(.*)\n\1>>>", messages[-1]["content"], re.S)
             say = m.group(2) if m else ""
@@ -124,17 +129,11 @@ class FakeLLM:
             return {"segments": [{"text": t, "style": "温柔、关切", "emotion": "concerned", "emotion_intensity": 0.8,
                                   "speed": 0.9, "pause_after_ms": 300, "nonverbal": "sigh" if i == 0 else None,
                                   "emphasis": []} for i, t in enumerate(split_sentences(say))]}
-        if kind == "judge" and "回复 A" in messages[-1]["content"] + system:
-            return {"winner": "A", "reason": "更贴合情境"}
-        if kind == "judge":
-            return {"scores": {k: 4 for k in ("role_consistency", "appropriateness", "helpfulness", "strategy_fit",
-                                              "non_sycophancy", "no_overclaim", "memory_use")},
-                    "detected_strategy": "comfort", "comments": "不错"}
         raise AssertionError(f"未预期的 JSON 请求：{system[:80]}")
 
     def kinds(self, dialog_only: bool = True) -> list[str]:
         out = [classify(k, m) for k, m in self.calls]
-        return [k for k in out if k not in MEMORY_KINDS] if dialog_only else out
+        return [k for k in out if k not in AUXILIARY_KINDS] if dialog_only else out
 
     def last(self, kind: str) -> list:
         for k, m in reversed(self.calls):

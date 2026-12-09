@@ -1,4 +1,4 @@
-"""规则导演与 plain 基线。"""
+"""规则导演与 整句配音。"""
 
 from __future__ import annotations
 

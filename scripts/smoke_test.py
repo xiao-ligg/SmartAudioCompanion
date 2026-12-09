@@ -1,7 +1,7 @@
 """真实 API 冒烟测试（需要在 .env 中配置 Key）。
 
 依次检查：千问分析（JSON）→ 千问回复生成（say/note + 输出防护）→ 百炼 embedding → 千问记忆抽取
-→ 配音导演（LLM 结构化输出）→ TTS 按配音脚本合成 + 后处理 → 用这段 WAV 跑千问 ASR（检查 emotion 字段、算字错误率）
+→ 配音导演（LLM 结构化输出）→ TTS 按配音脚本合成 + 后处理 → 用这段 WAV 跑千问 ASR（检查 emotion 字段）
 → （可选）emotion2vec 本地推理。不需要麦克风。
 
 用法：.venv/bin/python scripts/smoke_test.py [--engine qwen_cloud] [--voice Cherry] [--skip-tts] [--skip-ser]
@@ -21,7 +21,6 @@ import numpy as np
 
 from eqrole.agent.generator import MAX_CHARS, generate_reply, reply_with_guard
 from eqrole.director import VoiceDirector
-from eqrole.eval.metrics import cer
 from eqrole.agent.perception import fuse_voice_evidence
 from eqrole.agent.planner import analyze, apply_rules
 from eqrole.cards import Catalog
@@ -154,7 +153,7 @@ def main() -> int:
 
             x, sr = read_wav(wav)
             res = build_asr(s).transcribe(write_wav(resample(x, sr, 16000), 16000))
-            print(f"  文本：{res.text}  情绪：{res.emotion}  语种：{res.language}  字错误率：{cer(say, res.text):.1%}")
+            print(f"  文本：{res.text}  情绪：{res.emotion}  语种：{res.language}")
             if res.emotion is None:
                 raise RuntimeError("ASR 返回中没有 emotion 字段")
 

@@ -7,6 +7,7 @@
 {% endfor %}
 
 【用户意图标签】
+这些标签用于描述对方的意图。primary 和 secondary 从上面的回应策略中选，辅助策略可留 null。对方想闲聊时可以用 listen 自然接话。
 {% for key, name in INTENT_LABELS.items() %}
 - {{ key }}：{{ name }}
 {% endfor %}

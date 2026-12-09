@@ -20,8 +20,7 @@ from pydantic import BaseModel, Field, field_validator, model_validator
 
 StrategyName = Literal["listen", "comfort", "clarify", "advise", "disagree", "safety"]
 STRATEGY_NAMES: tuple[str, ...] = ("listen", "comfort", "clarify", "advise", "disagree", "safety")
-Mode = Literal["strategy", "direct"]
-MemoryMode = Literal["layered", "window"]  # window = 只给最近 N 轮原文（对照组）
+MemoryMode = Literal["layered", "window"]  # window = 只给最近 N 轮原文
 
 # 用户意图标签（LLM 输出 key，界面显示中文）
 INTENT_LABELS: dict[str, str] = {
@@ -126,7 +125,7 @@ class SegmentRender(BaseModel):
     duration_s: float
     infer_ms: int = 0
     native_speed: bool = False
-    request: dict[str, Any] = {}  # 发给引擎的关键参数（便于对比和排查）
+    request: dict[str, Any] = {}  # 发给引擎的关键参数（用于合成诊断）
 
 
 class RenderInfo(BaseModel):
@@ -153,6 +152,7 @@ class RoleCard(BaseModel):
     values: list[str] = []
     boundaries: list[str] = []
     knowledge_scope: list[str] = []
+    supported_tasks: list[str] = []
     catchphrases: list[str] = []
     taboo: list[str] = []
     sample_lines: list[str] = []
@@ -179,7 +179,7 @@ class Prosody(BaseModel):
 
 
 class VoiceHint(BaseModel):
-    """情境脚本中用来模拟声音证据（保证评测可复现）。"""
+    """情境脚本中用来模拟声音证据。"""
 
     ser_scores: list[EmotionScore] = []
     asr_emotion: Optional[str] = None
@@ -189,8 +189,6 @@ class VoiceHint(BaseModel):
 class ScenarioTurn(BaseModel):
     user: str
     voice_hint: Optional[VoiceHint] = None
-    expected_strategy: Optional[StrategyName] = None
-    notes: str = ""
 
 
 class ScenarioEpisode(BaseModel):
@@ -212,7 +210,6 @@ class Scenario(BaseModel):
     id: str
     title: str
     category: str  # comfort / clarify / disagree / advise / mixed / memory / guard
-    role_ids: list[str] = []  # 为空表示适用所有角色
     background: str = ""
     user_profile: str = ""
     goal: str = ""
@@ -220,9 +217,11 @@ class Scenario(BaseModel):
     episodes: list[ScenarioEpisode] = []  # 多次对话情境（与 turns 二选一）
 
     @model_validator(mode="after")
-    def _one_of(self) -> "Scenario":
-        if bool(self.turns) == bool(self.episodes):
-            raise ValueError("情境必须且只能填写 turns 或 episodes 之一")
+    def _check_content(self) -> "Scenario":
+        if self.turns and self.episodes:
+            raise ValueError("单段和多段示例台词只能选择一种")
+        if not (self.turns or self.episodes or self.background.strip() or self.goal.strip() or self.user_profile.strip()):
+            raise ValueError("请填写情境背景、人物处境、对话目标或示例台词")
         return self
 
     def script(self) -> list[ScriptLine]:
@@ -304,13 +303,26 @@ class StrategyPlan(BaseModel):
     avoid: list[str] = []
     question_to_ask: Optional[str] = None
     tone: str = ""
+    background_details: Optional[list[str]] = None  # 本轮需要明说的设定；旧计划没有这个字段
     voice_style: VoiceStyle = VoiceStyle()
     length: Literal["short", "medium"] = "short"
     pinned: bool = False  # 用户锁定了策略
     rule_notes: list[str] = []  # 规则层做过的调整（可解释性）
 
+    @field_validator("primary", "secondary", mode="before")
+    @classmethod
+    def _normalize_dialogue_label(cls, value):
+        # 千问偶尔把意图或任务判断写到策略字段；任务判断仍由独立字段校验。
+        if value in ("small_talk", "respond"):
+            return "listen"
+        return "disagree" if value == "decline" else value
+
+
+TaskScope = Literal["respond", "clarify", "decline"]
+
 
 class AnalyzeResult(BaseModel):
+    task_scope: TaskScope
     perception: Perception
     plan: StrategyPlan
 
@@ -329,7 +341,6 @@ class Overrides(BaseModel):
     strategy: Optional[StrategyName] = None
     plan_patch: Optional[PlanPatch] = None
     extra_instruction: Optional[str] = None  # 例如“更简短一点”
-    mode: Optional[Mode] = None
 
 
 # ---------------------------------------------------------------- 防护
@@ -368,6 +379,7 @@ class OutputIssue(BaseModel):
 
 class GuardReport(BaseModel):
     input: InputVerdict = InputVerdict()
+    task_scope: Optional[TaskScope] = None  # 旧版本未保存判断，重新回应时补做分析
     output_issues: list[OutputIssue] = []  # 最终采用版本之前出现过的全部问题
     action: Literal["pass", "cleaned", "rewritten", "fallback"] = "pass"
     attempts: int = 1
@@ -428,7 +440,7 @@ class TraceItem(BaseModel):
 
 
 class MemoryTrace(BaseModel):
-    """某一轮实际载入了哪些记忆（界面展示、评测、复现用）。"""
+    """某一轮实际载入了哪些记忆（供分析面板展示）。"""
 
     mode: MemoryMode
     items: list[TraceItem] = []
@@ -443,7 +455,6 @@ class MemoryTrace(BaseModel):
 class Variant(BaseModel):
     id: str
     turn_id: str
-    mode: Mode
     plan: Optional[StrategyPlan] = None
     reply_text: str
     audio_path: Optional[str] = None  # runtime/audio 下的文件名
@@ -486,7 +497,6 @@ class Instance(BaseModel):
     card: RoleCard
     label: str
     tts: TTSBinding
-    mode: Mode = "strategy"
     memory_mode: MemoryMode = "layered"
     scenario_id: Optional[str] = None
     tags: list[str] = []
@@ -494,13 +504,3 @@ class Instance(BaseModel):
     created_at: str = Field(default_factory=now_iso)
     last_active_at: Optional[str] = None
     turns: list[Turn] = []
-
-
-class Rating(BaseModel):
-    id: str
-    variant_id: str
-    rater: Literal["human", "llm"] = "human"
-    scores: dict[str, float] = {}
-    notes: str = ""
-    extra: dict[str, Any] = {}
-    created_at: str = Field(default_factory=now_iso)

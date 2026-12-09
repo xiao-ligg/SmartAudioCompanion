@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from pathlib import Path
-from typing import TypeVar
+from typing import Callable, Optional, TypeVar
 
 import yaml
 from pydantic import BaseModel, ValidationError
@@ -34,6 +34,7 @@ class Catalog:
 
     def __init__(self, data_dir: Path):
         self.data_dir = Path(data_dir)
+        self.custom_scenarios: Optional[Callable[[], dict[str, Scenario]]] = None
         self.reload()
 
     def reload(self) -> None:
@@ -52,15 +53,16 @@ class Catalog:
                 raise CatalogError(f"角色 id 重复：{role.id}（{path}）")
             self.roles[role.id] = role
 
-        self.scenarios: dict[str, Scenario] = {}
+        self._scenarios: dict[str, Scenario] = {}
         for path in sorted((self.data_dir / "scenarios").glob("*.yaml")):
             sc = _parse(Scenario, _load_yaml(path), path)
-            if sc.id in self.scenarios:
+            if sc.id in self._scenarios:
                 raise CatalogError(f"情境 id 重复：{sc.id}（{path}）")
-            unknown = [r for r in sc.role_ids if r not in self.roles]
-            if unknown:
-                raise CatalogError(f"{path} 引用了不存在的角色：{unknown}")
-            self.scenarios[sc.id] = sc
+            self._scenarios[sc.id] = sc
+
+    @property
+    def scenarios(self) -> dict[str, Scenario]:
+        return self._scenarios | self.custom_scenarios() if self.custom_scenarios else self._scenarios
 
 
     def role(self, role_id: str) -> RoleCard:

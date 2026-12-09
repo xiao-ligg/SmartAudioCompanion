@@ -14,7 +14,7 @@ def test_catalog_loads_all(catalog):
 
 
 def test_scenarios_cover_required_situations(catalog):
-    expected = {ln.turn.expected_strategy for s in catalog.scenarios.values() for ln in s.script()}
+    expected = {s.category for s in catalog.scenarios.values()}
     # 课题要求：安慰、追问、表达不同意见三种情境
     assert {"comfort", "clarify", "disagree"} <= expected
 
@@ -38,13 +38,9 @@ def test_prompts_render(catalog):
     role = catalog.role("study_buddy")
     text = render("analyze.md", role=role, strategies=list(catalog.strategies.values()))
     assert "林小舟" in text and "disagree" in text and "seek_advice" in text
-    direct = render("direct.md", role=role, extra_instruction=None, memory_text="", canary="ZQ-1", guard_note=None,
-                    feedback=None)
-    assert "策略" not in direct  # 对照组不包含策略指南
-    assert "ZQ-1" in direct and "AI 扮演的林小舟" in direct  # canary 与通用边界
 
 
-def test_scenario_must_have_turns_or_episodes(catalog):
+def test_scenario_supports_background_and_optional_examples(catalog):
     import pytest as _pytest
     from pydantic import ValidationError
 
@@ -52,6 +48,7 @@ def test_scenario_must_have_turns_or_episodes(catalog):
 
     with _pytest.raises(ValidationError):
         Scenario(id="x", title="x", category="x")
+    assert Scenario(id="x", title="x", category="mixed", background="在礼堂后台等开场").script() == []
     sc = catalog.scenario("memory_exam_followup")
     lines = sc.script()
     assert [ln.episode for ln in lines] == [0] * 9 + [1, 1] and lines[9].gap_hours == 50

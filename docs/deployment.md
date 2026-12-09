@@ -1,5 +1,13 @@
 # 部署说明
 
+## 本项目的 Windows 本地部署
+
+在仓库目录运行 `.\.venv\Scripts\python.exe -m eqrole.server --host 127.0.0.1 --port 8000`，打开 `http://127.0.0.1:8000`。首页高级模式的“模型与规则”可设置输入规则、附加审核模型和声音情绪识别，也可以查看、加载和释放本地 TTS。网页设置保存在 `runtime/model-controls.json`，下次启动时优先读取。
+
+本机的模型权重和独立推理环境位于 `runtime/deploy/`。`.env` 的 `TTS_ENGINES_FILE` 指向其中的 `tts_engines.yaml`，`VOICE_LIBRARY_FILE` 指向 `voices/library.yaml`。emotion2vec+ large 使用 CPU，Qwen3Guard-Gen-4B 使用 CUDA 和 4 位量化。Qwen3-TTS 的预设音色、克隆及 VoiceDesign 分别加载；IndexTTS-2.5 和 VoxCPM2 各有独立 Python 环境，Fish S2 Pro Q6 通过 s2.cpp 的 Vulkan 后端运行。使用时最多常驻一个本地 TTS，空闲五分钟后自动释放。
+
+本机如需补生成音色库中的参考音频，运行 `.\.venv\Scripts\python.exe scripts/make_voices.py --worker qwen-design`。逐个合成并校对读音可运行 `.\.venv\Scripts\python.exe scripts/tts_check.py --engine qwen3_tts_custom,qwen3_tts_clone,indextts25,voxcpm2,fish_s2 --asr`，WAV 位于 `runtime/exports/`。命令行测试有自己的进程管理器，宜在网页释放本地引擎后执行。
+
 ## 开发机与部署机
 
 | | 开发机（当前） | 部署机 |
@@ -58,7 +66,7 @@ EMBED_PROVIDER=dashscope           # 记忆检索用 text-embedding-v4；没有 
 ### Qwen3Guard int4 的两种做法
 
 - **transformers + bitsandbytes**：设置 `GUARD_BACKEND=transformers`、`GUARD_QUANT=4bit`（nf4），在主进程里加载官方权重，约占 3GB 显存。bitsandbytes 需要 0.45 及以上版本才支持 Blackwell。
-- **llama.cpp**：用社区的 Q4_K_M GGUF（例如 `Qwen3Guard-Gen-4B-Q4_K_M-GGUF`）启动 `llama-server -m <gguf> --port 9201 -ngl 99`，然后设置 `GUARD_BACKEND=openai`、`GUARD_URL=http://127.0.0.1:9201/v1`。官方目前没有发布 int4 版本，社区 GGUF 的质量要用 `scripts/eval_guard.py --providers rules,qwen3guard` 实测确认。
+- **llama.cpp**：用社区的 Q4_K_M GGUF（例如 `Qwen3Guard-Gen-4B-Q4_K_M-GGUF`）启动 `llama-server -m <gguf> --port 9201 -ngl 99`，然后设置 `GUARD_BACKEND=openai`、`GUARD_URL=http://127.0.0.1:9201/v1`。
 
 ### 防护与记忆相关配置
 
@@ -70,7 +78,7 @@ EMBED_PROVIDER=dashscope           # 记忆检索用 text-embedding-v4；没有 
 | `MEMORY_MODEL` | qwen-plus | 记忆抽取、摘要、反思；可以换成更便宜的千问模型 |
 | `MEMORY_ASYNC` | true | 记忆整理在后台线程执行 |
 | `EMBED_MODEL` / `EMBED_DIM` | text-embedding-v4 / 512 | 换模型或维度后，旧记忆的向量会自动重算 |
-| `RECENT_TURNS` / `HISTORY_TURNS` | 6 / 8 | 分层记忆的最近原文轮数 / 对照组的历史轮数 |
+| `RECENT_TURNS` / `HISTORY_TURNS` | 6 / 8 | 分层记忆的最近原文轮数 / 仅最近原文模式的历史轮数 |
 | `EPISODE_GAP_MIN` | 30 | 间隔超过多少分钟算新的一次聊天 |
 | `SEGMENT_TURNS` | 6 | 每多少轮生成一条段摘要 |
 | `BUDGET_*_CHARS` | 300 / 400 / 400 / 1500 | 画像、检索条目、摘要、最近原文的字数预算 |
@@ -78,7 +86,7 @@ EMBED_PROVIDER=dashscope           # 记忆检索用 text-embedding-v4；没有 
 
 其余可选项见 `.env.example`。如果百炼控制台给的是工作空间专属地址，把它填到 `DASHSCOPE_BASE_URL`。
 
-配置完成后运行 `.venv/bin/python scripts/smoke_test.py`，逐项检查：千问分析、生成、向量、记忆抽取、配音导演、TTS（默认千问云端，`--engine indextts25` 等可检查本地引擎）、ASR 情绪标签与字错误率、emotion2vec。本地引擎逐个检查用 `scripts/tts_check.py --engine all`。
+配置完成后运行 `.venv/bin/python scripts/smoke_test.py`，逐项检查：千问分析、生成、向量、记忆抽取、配音导演、TTS（默认千问云端，`--engine indextts25` 等可检查本地引擎）、ASR 转写和情绪标签、emotion2vec。本地引擎逐个检查用 `scripts/tts_check.py --engine all`。
 
 ## 启动
 
@@ -112,7 +120,7 @@ EMBED_PROVIDER=dashscope           # 记忆检索用 text-embedding-v4；没有 
 | 现象 | 处理 |
 |---|---|
 | 状态栏显示“未配置 DASHSCOPE_API_KEY” | 检查 `.env` 是否放在项目根目录，然后重启服务 |
-| TTS 引擎启动失败或超时 | 见 [tts.md](tts.md) 第 7 节；日志在 `runtime/logs/tts_<worker>.log` |
+| TTS 引擎启动失败或超时 | 见 [tts.md](tts.md) 第 6 节；日志在 `runtime/logs/tts_<worker>.log` |
 | `invalid_api_key` | 确认使用的是 sk- 开头的按量付费 Key，且与 `DASHSCOPE_BASE_URL` 的地域一致 |
 | 麦克风按钮报错 | 页面不是安全上下文（见上文），或浏览器拒绝了麦克风权限 |
 | 情绪识别失败 | 查看服务日志。这一项失败不影响对话，界面的“不确定判断”里会注明 |

@@ -1,8 +1,7 @@
-"""SQLite 持久化：角色实例、轮次、回复版本、评分，分层记忆（条目、摘要、变更日志），
-以及 TTS 受控比较与盲听评分。
+"""SQLite 持久化角色、情境、语音对话和记忆。
 
 结构化字段以 JSON 存储；记忆向量以 float32 BLOB 存储。对话相关的表都通过外键挂在 instances 上，
-删除实例时级联删除。库结构版本记在 PRAGMA user_version；遇到旧版本的库会改名备份后新建（不删数据）。
+删除实例时级联删除。库结构版本记在 PRAGMA user_version；升级前备份旧库，v3 对话在原库中继续使用。
 """
 
 from __future__ import annotations
@@ -13,23 +12,29 @@ import sqlite3
 import threading
 import time
 import uuid
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from pathlib import Path
 from typing import Any, Iterator, Optional
 
 import numpy as np
 
-from .schemas import (GuardReport, Instance, MemoryItem, MemoryTrace, Overrides, Perception, Rating, RenderInfo,
-                      RoleCard, SpeechScript, StrategyPlan, Summary, TTSBinding, Turn, Variant, VoiceEvidence,
+from .schemas import (GuardReport, Instance, MemoryItem, MemoryTrace, Overrides, Perception, RenderInfo,
+                      RoleCard, Scenario, SpeechScript, StrategyPlan, Summary, TTSBinding, Turn, Variant, VoiceEvidence,
                       now_iso)
 
 log = logging.getLogger(__name__)
-SCHEMA_VERSION = 3
+SCHEMA_VERSION = 4
 
 SCHEMA = """
+CREATE TABLE IF NOT EXISTS custom_roles (
+    id TEXT PRIMARY KEY, card TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS custom_scenarios (
+    id TEXT PRIMARY KEY, scenario TEXT NOT NULL
+);
 CREATE TABLE IF NOT EXISTS instances (
     id TEXT PRIMARY KEY, card_id TEXT NOT NULL, card TEXT NOT NULL, label TEXT NOT NULL, tts TEXT NOT NULL,
-    mode TEXT NOT NULL, memory_mode TEXT NOT NULL, scenario_id TEXT, tags TEXT, canary TEXT,
+    memory_mode TEXT NOT NULL, scenario_id TEXT, tags TEXT, canary TEXT,
     created_at TEXT NOT NULL, last_active_at TEXT
 );
 CREATE TABLE IF NOT EXISTS turns (
@@ -39,12 +44,8 @@ CREATE TABLE IF NOT EXISTS turns (
 );
 CREATE TABLE IF NOT EXISTS variants (
     id TEXT PRIMARY KEY, turn_id TEXT NOT NULL REFERENCES turns(id) ON DELETE CASCADE,
-    mode TEXT NOT NULL, plan TEXT, reply_text TEXT NOT NULL, note TEXT, audio_path TEXT, speech_script TEXT,
+    plan TEXT, reply_text TEXT NOT NULL, note TEXT, audio_path TEXT, speech_script TEXT,
     render TEXT, overrides TEXT, latency TEXT, memory_trace TEXT, guard TEXT, created_at TEXT NOT NULL
-);
-CREATE TABLE IF NOT EXISTS ratings (
-    id TEXT PRIMARY KEY, variant_id TEXT NOT NULL REFERENCES variants(id) ON DELETE CASCADE,
-    rater TEXT NOT NULL, scores TEXT, notes TEXT, extra TEXT, created_at TEXT NOT NULL
 );
 CREATE TABLE IF NOT EXISTS memories (
     id TEXT PRIMARY KEY, instance_id TEXT NOT NULL REFERENCES instances(id) ON DELETE CASCADE,
@@ -63,23 +64,8 @@ CREATE TABLE IF NOT EXISTS memory_log (
     id TEXT PRIMARY KEY, instance_id TEXT NOT NULL REFERENCES instances(id) ON DELETE CASCADE,
     memory_id TEXT, op TEXT NOT NULL, actor TEXT NOT NULL, detail TEXT, turn_id TEXT, created_at TEXT NOT NULL
 );
-CREATE TABLE IF NOT EXISTS tts_comparisons (
-    id TEXT PRIMARY KEY, name TEXT NOT NULL, config TEXT, created_at TEXT NOT NULL
-);
-CREATE TABLE IF NOT EXISTS tts_samples (
-    id TEXT PRIMARY KEY, comparison_id TEXT NOT NULL REFERENCES tts_comparisons(id) ON DELETE CASCADE,
-    item_idx INTEGER NOT NULL, item_key TEXT, text TEXT NOT NULL, engine TEXT NOT NULL, voice_id TEXT,
-    director TEXT NOT NULL, script TEXT, audio_path TEXT, render TEXT, metrics TEXT, error TEXT,
-    created_at TEXT NOT NULL
-);
-CREATE TABLE IF NOT EXISTS listen_ratings (
-    id TEXT PRIMARY KEY, sample_id TEXT NOT NULL REFERENCES tts_samples(id) ON DELETE CASCADE,
-    rater TEXT NOT NULL, scores TEXT, best INTEGER NOT NULL DEFAULT 0, notes TEXT, created_at TEXT NOT NULL
-);
 CREATE INDEX IF NOT EXISTS idx_turns_instance ON turns(instance_id, idx);
-CREATE INDEX IF NOT EXISTS idx_tts_samples_cmp ON tts_samples(comparison_id, item_idx);
 CREATE INDEX IF NOT EXISTS idx_variants_turn ON variants(turn_id);
-CREATE INDEX IF NOT EXISTS idx_ratings_variant ON ratings(variant_id);
 CREATE INDEX IF NOT EXISTS idx_memories_instance ON memories(instance_id, status);
 CREATE INDEX IF NOT EXISTS idx_summaries_instance ON summaries(instance_id, level);
 CREATE INDEX IF NOT EXISTS idx_memlog_instance ON memory_log(instance_id, created_at);
@@ -129,7 +115,7 @@ class Store:
             c.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
 
     def _migrate_if_old(self) -> None:
-        """旧版本的库（结构不兼容）改名备份后新建。"""
+        """升级 v3 数据；更早的不兼容结构保留原库备份。"""
         if not self.db_path.exists():
             return
         conn = sqlite3.connect(self.db_path)
@@ -138,7 +124,22 @@ class Store:
             has_tables = conn.execute("SELECT COUNT(*) FROM sqlite_master WHERE type='table'").fetchone()[0]
         finally:
             conn.close()
-        if has_tables and version < SCHEMA_VERSION:
+        if version == 3:
+            # 保留旧库快照，在原库中升级，已有实例、对话与音频路径继续有效。
+            with closing(sqlite3.connect(self.db_path, timeout=30)) as conn, conn:
+                conn.execute("BEGIN IMMEDIATE")
+                if conn.execute("PRAGMA user_version").fetchone()[0] != 3:
+                    return
+                backup = self.db_path.with_name(f"{self.db_path.name}.bak-v3-{time.time_ns()}")
+                with closing(sqlite3.connect(self.db_path)) as source, closing(sqlite3.connect(backup)) as dest:
+                    source.backup(dest)
+                for table in ("listen_ratings", "tts_samples", "tts_comparisons", "ratings"):
+                    conn.execute(f"DROP TABLE IF EXISTS {table}")
+                for table in ("instances", "variants"):
+                    conn.execute(f"ALTER TABLE {table} DROP COLUMN mode")
+                conn.execute("PRAGMA user_version = 4")
+            return
+        if has_tables and version < 3:
             backup = self.db_path.with_name(f"{self.db_path.name}.bak-v{version or 2}-{int(time.time())}")
             for suffix in ("", "-wal", "-shm"):
                 src = Path(str(self.db_path) + suffix)
@@ -159,18 +160,50 @@ class Store:
         finally:
             conn.close()
 
+    def create_custom_role(self, draft: RoleCard) -> RoleCard:
+        card, _ = self.save_materials(draft, None)
+        return card
+
+    def save_materials(self, role: Optional[RoleCard], scenario: Optional[Scenario]):
+        card = role.model_copy(update={"id": new_id("custom")}) if role else None
+        if scenario:
+            scenario = scenario.model_copy(update={"id": new_id("sc")})
+        with self._conn() as c:
+            if card:
+                c.execute("INSERT INTO custom_roles VALUES (?, ?)", (card.id, card.model_dump_json()))
+            if scenario:
+                c.execute("INSERT INTO custom_scenarios VALUES (?, ?)", (scenario.id, scenario.model_dump_json()))
+        return card, scenario
+
+    def custom_scenarios(self) -> dict[str, Scenario]:
+        with self._conn() as c:
+            return {r["id"]: Scenario.model_validate_json(r["scenario"]) for r in
+                    c.execute("SELECT id, scenario FROM custom_scenarios ORDER BY rowid")}
+
+    def custom_roles(self) -> list[RoleCard]:
+        with self._conn() as c:
+            return [RoleCard.model_validate_json(row["card"]) for row in
+                    c.execute("SELECT card FROM custom_roles ORDER BY rowid")]
+
+    def custom_role(self, role_id: str) -> RoleCard:
+        with self._conn() as c:
+            row = c.execute("SELECT card FROM custom_roles WHERE id=?", (role_id,)).fetchone()
+        if row is None:
+            raise NotFound(f"未知角色：{role_id}")
+        return RoleCard.model_validate_json(row["card"])
+
     # ------------------------------------------------------------ instances
     def create_instance(self, inst: Instance) -> Instance:
         with self._conn() as c:
-            c.execute("INSERT INTO instances VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
+            c.execute("INSERT INTO instances VALUES (?,?,?,?,?,?,?,?,?,?,?)",
                       (inst.id, inst.card_id, inst.card.model_dump_json(), inst.label, inst.tts.model_dump_json(),
-                       inst.mode, inst.memory_mode, inst.scenario_id, json.dumps(inst.tags, ensure_ascii=False),
+                       inst.memory_mode, inst.scenario_id, json.dumps(inst.tags, ensure_ascii=False),
                        inst.canary, inst.created_at, inst.last_active_at))
         return inst
 
     def _instance_from_row(self, r: sqlite3.Row) -> Instance:
         return Instance(id=r["id"], card_id=r["card_id"], card=RoleCard.model_validate_json(r["card"]),
-                        label=r["label"], tts=TTSBinding.model_validate_json(r["tts"]), mode=r["mode"],
+                        label=r["label"], tts=TTSBinding.model_validate_json(r["tts"]),
                         memory_mode=r["memory_mode"], scenario_id=r["scenario_id"],
                         tags=json.loads(r["tags"] or "[]"), canary=r["canary"] or "", created_at=r["created_at"],
                         last_active_at=r["last_active_at"])
@@ -267,7 +300,7 @@ class Store:
 
     # ------------------------------------------------------------ variants
     def _variant_from_row(self, r: sqlite3.Row) -> Variant:
-        return Variant(id=r["id"], turn_id=r["turn_id"], mode=r["mode"], plan=_load(StrategyPlan, r["plan"]),
+        return Variant(id=r["id"], turn_id=r["turn_id"], plan=_load(StrategyPlan, r["plan"]),
                        reply_text=r["reply_text"], note=r["note"], audio_path=r["audio_path"],
                        speech_script=_load(SpeechScript, r["speech_script"]), render=_load(RenderInfo, r["render"]),
                        overrides=_load(Overrides, r["overrides"]),
@@ -288,8 +321,8 @@ class Store:
 
     def add_variant(self, v: Variant) -> Variant:
         with self._conn() as c:
-            c.execute("INSERT INTO variants VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
-                      (v.id, v.turn_id, v.mode, _dump(v.plan), v.reply_text, v.note, v.audio_path,
+            c.execute("INSERT INTO variants VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                      (v.id, v.turn_id, _dump(v.plan), v.reply_text, v.note, v.audio_path,
                        _dump(v.speech_script), _dump(v.render), _dump(v.overrides), json.dumps(v.latency_ms),
                        _dump(v.memory_trace), _dump(v.guard), v.created_at))
         return v
@@ -310,25 +343,6 @@ class Store:
         with self._conn() as c:
             c.execute("UPDATE variants SET audio_path = ?, speech_script = ?, render = ?, latency = ? WHERE id = ?",
                       (audio_path, _dump(script), _dump(render), json.dumps(latency_ms), variant_id))
-
-    # ------------------------------------------------------------ ratings
-    def add_rating(self, rating: Rating) -> Rating:
-        with self._conn() as c:
-            c.execute("INSERT INTO ratings VALUES (?,?,?,?,?,?,?)",
-                      (rating.id, rating.variant_id, rating.rater, json.dumps(rating.scores), rating.notes,
-                       json.dumps(rating.extra, ensure_ascii=False), rating.created_at))
-        return rating
-
-    def ratings_for(self, variant_ids: list[str]) -> list[Rating]:
-        if not variant_ids:
-            return []
-        marks = ",".join("?" * len(variant_ids))
-        with self._conn() as c:
-            rows = c.execute(f"SELECT * FROM ratings WHERE variant_id IN ({marks}) ORDER BY created_at",
-                             variant_ids).fetchall()
-        return [Rating(id=r["id"], variant_id=r["variant_id"], rater=r["rater"], scores=json.loads(r["scores"] or "{}"),
-                       notes=r["notes"] or "", extra=json.loads(r["extra"] or "{}"), created_at=r["created_at"])
-                for r in rows]
 
     # ------------------------------------------------------------ memories
     @staticmethod
@@ -446,70 +460,3 @@ class Store:
         return [{"id": r["id"], "memory_id": r["memory_id"], "op": r["op"], "actor": r["actor"],
                  "detail": json.loads(r["detail"] or "{}"), "turn_id": r["turn_id"], "created_at": r["created_at"]}
                 for r in rows]
-
-    # ------------------------------------------------------------ TTS 受控比较与盲听
-    def create_comparison(self, name: str, config: dict) -> str:
-        cid = new_id("cmp")
-        with self._conn() as c:
-            c.execute("INSERT INTO tts_comparisons VALUES (?,?,?,?)",
-                      (cid, name, json.dumps(config, ensure_ascii=False), now_iso()))
-        return cid
-
-    def add_tts_sample(self, comparison_id: str, *, item_idx: int, item_key: str, text: str, engine: str,
-                       voice_id: str, director: str, script: Optional[SpeechScript], audio_path: Optional[str],
-                       render: Optional[RenderInfo], metrics: Optional[dict] = None,
-                       error: Optional[str] = None) -> str:
-        sid = new_id("smp")
-        with self._conn() as c:
-            c.execute("INSERT INTO tts_samples VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
-                      (sid, comparison_id, item_idx, item_key, text, engine, voice_id, director, _dump(script),
-                       audio_path, _dump(render), json.dumps(metrics or {}, ensure_ascii=False), error, now_iso()))
-        return sid
-
-    def update_sample_metrics(self, sample_id: str, metrics: dict) -> None:
-        with self._conn() as c:
-            c.execute("UPDATE tts_samples SET metrics = ? WHERE id = ?",
-                      (json.dumps(metrics, ensure_ascii=False), sample_id))
-
-    def list_comparisons(self) -> list[dict]:
-        with self._conn() as c:
-            rows = c.execute("SELECT c.*, (SELECT COUNT(*) FROM tts_samples s WHERE s.comparison_id = c.id) AS n, "
-                             "(SELECT COUNT(*) FROM listen_ratings r JOIN tts_samples s ON r.sample_id = s.id "
-                             "WHERE s.comparison_id = c.id) AS n_ratings FROM tts_comparisons c "
-                             "ORDER BY c.created_at DESC").fetchall()
-        return [{"id": r["id"], "name": r["name"], "config": json.loads(r["config"] or "{}"), "n_samples": r["n"],
-                 "n_ratings": r["n_ratings"], "created_at": r["created_at"]} for r in rows]
-
-    def get_comparison(self, comparison_id: str) -> dict:
-        with self._conn() as c:
-            r = c.execute("SELECT * FROM tts_comparisons WHERE id = ?", (comparison_id,)).fetchone()
-            if r is None:
-                raise NotFound(f"比较不存在：{comparison_id}")
-            rows = c.execute("SELECT * FROM tts_samples WHERE comparison_id = ? ORDER BY item_idx, rowid",
-                             (comparison_id,)).fetchall()
-        samples = [{"id": x["id"], "item_idx": x["item_idx"], "item_key": x["item_key"], "text": x["text"],
-                    "engine": x["engine"], "voice_id": x["voice_id"], "director": x["director"],
-                    "script": json.loads(x["script"]) if x["script"] else None, "audio_path": x["audio_path"],
-                    "render": json.loads(x["render"]) if x["render"] else None,
-                    "metrics": json.loads(x["metrics"] or "{}"), "error": x["error"]} for x in rows]
-        return {"id": r["id"], "name": r["name"], "config": json.loads(r["config"] or "{}"),
-                "created_at": r["created_at"], "samples": samples}
-
-    def add_listen_rating(self, sample_id: str, rater: str, scores: dict, best: bool = False, notes: str = "") -> str:
-        rid = new_id("lr")
-        with self._conn() as c:
-            if c.execute("SELECT 1 FROM tts_samples WHERE id = ?", (sample_id,)).fetchone() is None:
-                raise NotFound(f"样本不存在：{sample_id}")
-            c.execute("INSERT INTO listen_ratings VALUES (?,?,?,?,?,?,?)",
-                      (rid, sample_id, rater, json.dumps(scores), int(best), notes, now_iso()))
-        return rid
-
-    def listen_ratings(self, comparison_id: str) -> list[dict]:
-        with self._conn() as c:
-            rows = c.execute("SELECT r.*, s.engine, s.director, s.item_idx FROM listen_ratings r "
-                             "JOIN tts_samples s ON r.sample_id = s.id WHERE s.comparison_id = ? "
-                             "ORDER BY r.created_at", (comparison_id,)).fetchall()
-        return [{"id": r["id"], "sample_id": r["sample_id"], "rater": r["rater"],
-                 "scores": json.loads(r["scores"] or "{}"), "best": bool(r["best"]), "notes": r["notes"] or "",
-                 "engine": r["engine"], "director": r["director"], "item_idx": r["item_idx"],
-                 "created_at": r["created_at"]} for r in rows]

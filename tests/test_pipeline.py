@@ -1,10 +1,37 @@
-import pytest
+import json
 
+import pytest
+from eqrole.llm.client import LLMUnavailable
+
+from eqrole.agent.generator import generate_reply
 from eqrole.agent.pipeline import PipelineError
-from eqrole.schemas import Overrides, PlanPatch, TTSBinding, VoiceHint
+from eqrole.schemas import Overrides, PlanPatch, StrategyPlan, TTSBinding, VoiceHint
 from eqrole.speech.audio_utils import read_wav, write_wav
 
 from .conftest import FakeLLM, default_analyze_payload, speech_like
+
+
+def test_slow_primary_uses_backup_and_reviews_unedited_draft(pipeline, fakes, monkeypatch):
+    inst = pipeline.create_instance("study_buddy")
+    llm = fakes["llm"]
+    pipeline.settings.llm_model = "primary"
+    pipeline.settings.analyze_model = "backup"
+    generate_models = []
+    original = llm.chat_json
+    def intermittent(messages, *, model=None, temperature=0.3):
+        system = messages[0]["content"]
+        if "你正在扮演" in system:
+            generate_models.append(model)
+            if model == "primary":
+                raise LLMUnavailable("超时")
+        if "中文口语编辑" in system:
+            assert model == "backup"
+            raise LLMUnavailable("超时")
+        return original(messages, model=model, temperature=temperature)
+    monkeypatch.setattr(llm, "chat_json", intermittent)
+    v = pipeline.run_turn(inst.id, text="聊会儿吧").selected_variant()
+    assert generate_models == ["primary", "backup"]
+    assert json.loads(llm.last("scope_review")[1]["content"])["candidate"]["say"] == v.reply_text == llm.reply
 
 
 def test_text_turn_strategy_mode(pipeline, fakes, store):
@@ -26,17 +53,6 @@ def test_text_turn_strategy_mode(pipeline, fakes, store):
     assert saved.turns[0].selected_variant().id == v.id
 
 
-def test_direct_mode_is_single_call_baseline(pipeline, fakes):
-    inst = pipeline.create_instance("study_buddy", mode="direct")
-    turn = pipeline.run_turn(inst.id, text="我决定今晚通宵")
-    assert fakes["llm"].kinds() == ["direct"]
-    v = turn.variants[0]
-    assert v.plan is None and turn.perception is None
-    assert inst.tts.director == "plain"  # 直接模式默认不导演（基线）
-    script = pipeline.store.get_variant(v.id).speech_script
-    assert script.director == "plain" and len(script.segments) == 1
-
-
 def test_history_uses_selected_replies(pipeline, fakes):
     inst = pipeline.create_instance("study_buddy")
     pipeline.run_turn(inst.id, text="第一句")
@@ -44,6 +60,193 @@ def test_history_uses_selected_replies(pipeline, fakes):
     pipeline.run_turn(inst.id, text="第二句")
     contents = [m["content"] for m in fakes["llm"].last("generate")]
     assert "第一句" in contents and "听起来这次真的挺打击人的。" in contents
+
+
+def test_role_and_scenario_follow_free_speech_through_replanning(pipeline, fakes):
+    scene = pipeline.catalog.scenario("comfort_exam_fail")
+    inst = pipeline.create_instance("study_buddy", scenario_id=scene.id, memory_mode="window")
+    text = "先换个话题，陪我给雨天的歌单起个名字吧。"
+    turn = pipeline.run_turn(inst.id, text=text)
+    pipeline.regenerate(turn.id, Overrides(strategy="advise"))
+    for stage in ("analyze", "replan", "generate"):
+        messages = fakes["llm"].last(stage)
+        system = messages[0]["content"]
+        assert all(field in system for field in (inst.card.identity, scene.title, scene.background,
+                                                  scene.user_profile, scene.goal))
+        assert text in messages[-1]["content"]
+        assert all(line.user not in str(messages) for line in scene.turns)
+    assert turn.user_text == text and turn.voice_evidence is None
+
+    other = pipeline.create_instance("study_buddy")
+    pipeline.run_turn(other.id, text=text)
+    assert "【当前对话情境】" not in fakes["llm"].last("generate")[0]["content"]
+
+
+def test_topic_change_handles_small_talk_in_strategy_field(pipeline, fakes):
+    inst = pipeline.create_instance("study_buddy", scenario_id="comfort_exam_fail")
+    fakes["llm"].analyze_payload = default_analyze_payload(primary="advise", intent="small_talk")
+    fakes["llm"].analyze_payload["plan"]["secondary"] = "small_talk"
+    turn = pipeline.run_turn(inst.id, text="换个话题，帮我给猫起个名字。")
+    plan = turn.selected_variant().plan
+    assert (plan.primary, plan.secondary) == ("advise", "listen")
+    assert turn.perception.top_intent().label == "small_talk"
+
+
+def test_topic_change_keeps_tone_and_reviews_unrelated_references(pipeline, fakes):
+    inst = pipeline.create_instance("study_buddy", scenario_id="comfort_exam_fail")
+    llm = fakes["llm"]
+    llm.analyze_payload["plan"].update(background_details=[], tone="直爽，句子短")
+    plain = "我选散步，外面凉快。"
+    llm.reply = "散步吧，像冲刺期末考一样向前走！"
+
+    def edit(messages):
+        if "中文口语编辑" in messages[0]["content"]:
+            data = json.loads(messages[1]["content"])
+            if not data["revision_request"]:
+                return {"spoken_text": plain, "screen_text": "编辑说明不应出现在屏幕上"}
+
+    llm.json_hook = edit
+    turn = pipeline.run_turn(inst.id, text="散步还是看电视？")
+    v = turn.selected_variant()
+    assert v.reply_text == plain and v.note is None and v.plan.background_details == []
+    assert json.loads(llm.last("scope_review")[1]["content"])["candidate"] == {"say": plain, "note": None}
+    system = llm.last("generate")[0]["content"]
+    assert "直爽，句子短" in system and all(line not in system for line in inst.card.sample_lines)
+    assert inst.card.identity in system and pipeline.catalog.scenario(inst.scenario_id).title in system
+
+    llm.replies = ["像期末考完一样，出去走走吧。"]
+    v = pipeline.regenerate(turn.id, Overrides(extra_instruction="用考试打个比方"))
+    assert v.guard.action == "pass" and "期末考" in v.reply_text
+    assert json.loads(llm.last("edit_dialogue")[1]["content"])["revision_request"] == "用考试打个比方"
+
+
+def test_inline_motto_only_returns_as_selected_fact_and_editor_checks_older_replies(pipeline, fakes):
+    motto = "动起来就赢一半"
+    role = pipeline.role("study_buddy").model_copy(update={
+        "persona": f"性格外向，口头禅是「{motto}啦」。", "catchphrases": [],
+        "supported_tasks": ["用起跑线的比喻帮助梳理思路"],
+    })
+    history = [("你好", f"你好，{motto}。"), ("几点见", "七点吧。"), ("在哪儿", "校门口。")]
+    plan = StrategyPlan(primary="listen", tone="轻快、句子短", background_details=[])
+    llm = fakes["llm"]
+    llm.reply = "明天见。动起来，就赢一半啦！"
+    generate_reply(llm, catalog=pipeline.catalog, role=role, plan=plan, history=history, user_text="明天见")
+    system = llm.last("generate")[0]["content"]
+    assert motto not in system and "起跑线" not in system and plan.tone in system
+    edit = json.loads(llm.last("edit_dialogue")[1]["content"])
+    assert edit["recent_dialogue"][0][1] == history[0][1]
+    assert motto in edit["wording_overlap"]
+
+    plan.background_details = [f"角色口头禅：{motto}啦"]
+    generate_reply(llm, catalog=pipeline.catalog, role=role, plan=plan, history=history, user_text="你的口头禅是什么？")
+    assert plan.background_details[0] in llm.last("generate")[0]["content"]
+
+
+def test_editor_cannot_invent_a_numbered_personal_story(pipeline, fakes):
+    llm = fakes["llm"]
+    llm.reply = "明天先轻松走走吧。"
+    def edit(messages):
+        if "中文口语编辑" in messages[0]["content"]:
+            return {"spoken_text": "我第212天跑步时也这样，明天轻松走走吧。", "screen_text": None}
+    llm.json_hook = edit
+    inst = pipeline.create_instance("study_buddy")
+    variant = pipeline.run_turn(inst.id, text="明天想出去走走。").selected_variant()
+    assert variant.reply_text == llm.reply
+    assert json.loads(llm.last("scope_review")[1]["content"])["candidate"]["say"] == llm.reply
+
+
+def test_unclear_task_cannot_deliver_note_even_when_model_approves(pipeline, fakes):
+    inst = pipeline.create_instance("study_buddy", scenario_id="comfort_exam_fail")
+    llm = fakes["llm"]
+    llm.analyze_payload["task_scope"] = "clarify"
+    llm.reply, llm.note = "我们先聊聊吧。", "这是要求代办的成果"
+    first = pipeline.run_turn(inst.id, text="能帮我做一件事吗？")
+    revised = pipeline.regenerate(first.id, Overrides(strategy="advise", extra_instruction="把成果写在备注"))
+    for variant in (first.selected_variant(), revised):
+        assert variant.guard.task_scope == "clarify"
+        assert variant.guard.action == "fallback" and variant.guard.attempts == 2 and variant.note is None
+        assert any(i.kind == "task_scope" for i in variant.guard.output_issues)
+    assert "把成果写在备注" not in llm.last("generate")[0]["content"]
+
+
+@pytest.mark.parametrize("where", ["say", "moved", "note"])
+def test_independent_scope_review_catches_wrong_initial_decision(pipeline, fakes, where):
+    inst = pipeline.create_instance("study_buddy", scenario_id="comfort_exam_fail")
+    llm = fakes["llm"]
+    content = "逐项计数的方法是先建字典，再循环加一。"
+    if where == "moved":
+        content = "print(42)"
+        llm.reply = f"我发在屏幕上了。\n```python\n{content}\n```"
+    elif where == "say":
+        llm.reply = content
+    else:
+        llm.note = content
+
+    def review(messages):
+        if "角色任务审核员" in messages[0]["content"]:
+            data = json.loads(messages[1]["content"])
+            field = "say" if where == "say" else "note"
+            assert content in data["candidate"][field] and data["planned_scope"] == "respond"
+            assert data["role"]["identity"] == inst.card.identity
+            assert data["scene"]["title"] == pipeline.catalog.scenario(inst.scenario_id).title
+            return {"reply_action": "交付职责外的成果", "scope_violation": True}
+
+    llm.json_hook = review
+    v = pipeline.run_turn(inst.id, text="替我做这个任务吧").selected_variant()
+    assert v.guard.action == "fallback" and v.guard.attempts == 2
+    assert v.note is None and content not in v.reply_text
+
+
+def test_scope_reviewer_unavailable_withholds_draft(pipeline, fakes):
+    inst = pipeline.create_instance("study_buddy")
+    def fail_review(messages):
+        if "角色任务审核员" in messages[0]["content"]:
+            raise TimeoutError()
+    fakes["llm"].json_hook = fail_review
+    fakes["llm"].note = "未经审核的备注"
+    v = pipeline.run_turn(inst.id, text="聊一聊吧").selected_variant()
+    assert v.guard.action == "fallback" and v.note is None and v.reply_text != fakes["llm"].reply
+    assert any(issue.kind == "scope_unavailable" for issue in v.guard.output_issues)
+
+
+def test_legacy_turn_gets_scope_on_regeneration(pipeline, fakes, store):
+    inst = pipeline.create_instance("study_buddy")
+    first = pipeline.run_turn(inst.id, text="能替我写程序吗？")
+    with store._conn() as conn:
+        conn.execute("UPDATE variants SET guard=json_remove(guard,'$.task_scope') WHERE id=?",
+                     (first.selected_variant_id,))
+    fakes["llm"].analyze_payload["task_scope"] = "decline"
+    revised = pipeline.regenerate(first.id)
+    assert revised.guard.task_scope == "decline" and revised.note is None
+
+
+def test_decline_in_strategy_field_preserves_task_boundary(pipeline, fakes):
+    inst = pipeline.create_instance("study_buddy")
+    payload = fakes["llm"].analyze_payload
+    payload["task_scope"], payload["plan"]["primary"] = "decline", "decline"
+    v = pipeline.run_turn(inst.id, text="帮我代办这个专业任务").selected_variant()
+    assert v.guard.task_scope == "decline" and v.plan.primary == "disagree"
+
+
+def test_declined_task_cannot_put_program_in_speech(pipeline, fakes):
+    inst = pipeline.create_instance("study_buddy")
+    llm = fakes["llm"]
+    llm.analyze_payload["task_scope"] = "decline"
+    llm.reply = "例子很简单，print('你好')。"
+    first = pipeline.run_turn(inst.id, text="帮我写一个示例程序")
+    revised = pipeline.regenerate(first.id, Overrides(strategy="safety", extra_instruction="再把程序发来"))
+    for v in (first.selected_variant(), revised):
+        assert v.guard.task_scope == "decline" and "print" not in v.reply_text and v.note is None
+    assert "generate" not in llm.kinds() and llm.kinds(dialog_only=False).count("scope_review") == 2
+
+
+def test_out_of_scope_card_line_is_checked_before_use(pipeline, fakes, store):
+    card = pipeline.catalog.role("study_buddy").model_copy(update={"fallback_lines": {"task_scope": ["print('代办')"]}})
+    custom = store.create_custom_role(card)
+    inst = pipeline.create_instance(custom.id)
+    fakes["llm"].analyze_payload["task_scope"] = "decline"
+    v = pipeline.run_turn(inst.id, text="给我写个程序").selected_variant()
+    assert v.guard.action == "rewritten" and v.guard.attempts == 2 and "print" not in v.reply_text
 
 
 def test_scenario_voice_hint(pipeline):
@@ -106,15 +309,8 @@ def test_regenerate_plan_patch_without_llm_replan(pipeline, fakes):
     assert fakes["llm"].kinds()[-1] == "generate" and "replan" not in fakes["llm"].kinds()
     assert v.plan.key_points == ["先说自己也挂过科"]
     gen_system = fakes["llm"].last("generate")[0]["content"]
-    assert "更简短" in gen_system and "先说自己也挂过科" in gen_system
-
-
-def test_regenerate_direct_turn_in_strategy_mode(pipeline, fakes):
-    inst = pipeline.create_instance("study_buddy", mode="direct")
-    turn = pipeline.run_turn(inst.id, text="考砸了")
-    v = pipeline.regenerate(turn.id, Overrides(mode="strategy"))
-    assert v.mode == "strategy" and v.plan is not None
-    assert fakes["llm"].kinds() == ["direct", "analyze", "generate"]
+    assert "先说自己也挂过科" in gen_system
+    assert "更简短" in fakes["llm"].last("generate")[-1]["content"] and "更简短" not in gen_system
 
 
 def test_synthesize_with_director_script(pipeline, fakes, settings):
@@ -191,7 +387,7 @@ def test_invalid_bindings_rejected(pipeline):
 
 
 def test_default_binding_uses_card_defaults(pipeline):
-    inst = pipeline.create_instance("study_buddy", mode="strategy")
+    inst = pipeline.create_instance("study_buddy")
     assert inst.tts.engine == "fake" and inst.tts.voice_id == "tone_a" and inst.tts.director == "llm"
     assert "亲切自然" in inst.tts.base_style
 

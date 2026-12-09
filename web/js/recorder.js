@@ -4,7 +4,6 @@
 const VAD_BASE = "https://cdn.jsdelivr.net/npm/@ricky0123/vad-web@0.0.31/dist/";
 const ORT_BASE = "https://cdn.jsdelivr.net/npm/onnxruntime-web@1.22.0/dist/";
 const TARGET_SR = 16000;
-const MIC_CONSTRAINTS = { audio: { channelCount: 1, echoCancellation: true, noiseSuppression: true, autoGainControl: true } };
 
 export function encodeWav(samples, sampleRate = TARGET_SR) {
   const buffer = new ArrayBuffer(44 + samples.length * 2);
@@ -47,9 +46,10 @@ function resampleLinear(x, srIn, srOut) {
 
 export class VoiceInput {
   /**
-   * @param {{onUtterance: (wav: Blob) => void, onState: (state: string, text: string) => void}} cb
+   * @param {{getStream: () => Promise<MediaStream>, onUtterance: (wav: Blob) => void, onState: (state: string, text: string) => void}} cb
    */
-  constructor({ onUtterance, onState }) {
+  constructor({ getStream, onUtterance, onState }) {
+    this.getStream = getStream;
     this.onUtterance = onUtterance;
     this.onState = onState || (() => {});
     this.micvad = null;
@@ -67,8 +67,12 @@ export class VoiceInput {
     if (!this.vadAvailable) {
       throw new Error("VAD 组件未加载（可能无法访问 jsdelivr CDN），请使用“按住说话”。");
     }
+    this._state("processing", "正在打开麦克风与语音检测模型……");
     if (!this.micvad) {
-      this._state("processing", "正在加载语音检测模型……");
+      const openStream = async () => {
+        this.vadStream = await this.getStream();
+        return this.vadStream;
+      };
       this.micvad = await window.vad.MicVAD.new({
         model: "v5",
         baseAssetPath: VAD_BASE,
@@ -76,7 +80,9 @@ export class VoiceInput {
         redemptionMs: 1000, // 说完后停顿约 1 秒视为一句结束
         minSpeechMs: 400,
         preSpeechPadMs: 300,
-        getStream: () => navigator.mediaDevices.getUserMedia(MIC_CONSTRAINTS),
+        startOnLoad: false,
+        getStream: openStream,
+        resumeStream: openStream,
         onSpeechStart: () => this._state("speaking", "正在说话……"),
         onVADMisfire: () => this._state("listening", "正在听（刚才太短，已忽略）"),
         onSpeechEnd: (audio) => {
@@ -85,14 +91,22 @@ export class VoiceInput {
         },
       });
     }
+    try {
+      await this.micvad.start();
+    } catch (error) {
+      this.vadStream?.getTracks().forEach(track => track.stop());
+      this.vadStream = null;
+      this.micvad = null;
+      throw error;
+    }
     this.continuous = true;
-    await this.micvad.start();
     this._state("listening", "正在听，请说话");
   }
 
   async stopContinuous() {
     this.continuous = false;
     if (this.micvad) await this.micvad.pause();
+    this.vadStream = null;
     this._state("idle", "麦克风未开启");
   }
 
@@ -112,17 +126,26 @@ export class VoiceInput {
   }
 
   async startPTT() {
-    const stream = await navigator.mediaDevices.getUserMedia(MIC_CONSTRAINTS);
-    const ctx = new AudioContext();
-    await ctx.audioWorklet.addModule("js/pcm-worklet.js");
-    const source = ctx.createMediaStreamSource(stream);
-    const node = new AudioWorkletNode(ctx, "pcm-capture");
-    const chunks = [];
-    node.port.onmessage = (e) => chunks.push(e.data);
-    const mute = ctx.createGain();
-    mute.gain.value = 0;
-    source.connect(node).connect(mute).connect(ctx.destination);
-    this.ptt = { stream, ctx, source, node, chunks };
+    this._state("processing", "正在打开麦克风……");
+    const stream = await this.getStream();
+    let ctx;
+    try {
+      ctx = new AudioContext();
+      await ctx.resume();
+      await ctx.audioWorklet.addModule("js/pcm-worklet.js");
+      const source = ctx.createMediaStreamSource(stream);
+      const node = new AudioWorkletNode(ctx, "pcm-capture");
+      const chunks = [];
+      node.port.onmessage = (e) => chunks.push(e.data);
+      const mute = ctx.createGain();
+      mute.gain.value = 0;
+      source.connect(node).connect(mute).connect(ctx.destination);
+      this.ptt = { stream, ctx, source, node, chunks };
+    } catch (error) {
+      stream.getTracks().forEach(t => t.stop());
+      if (ctx) await ctx.close();
+      throw error;
+    }
     this._state("speaking", "录音中，松开发送");
   }
 

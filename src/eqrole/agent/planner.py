@@ -40,11 +40,13 @@ def _scrub(text: str, boundary: str) -> str:
 
 def analyze(llm: LLMClient, *, catalog: Catalog, role: RoleCard, history: list[tuple[str, str]],
             user_text: str, evidence: Optional[VoiceEvidence], recent_strategies: list[str],
-            memory_text: str = "", guard_hint: str = "", model: Optional[str] = None) -> AnalyzeResult:
+            memory_text: str = "", scenario_context: str = "", guard_hint: str = "",
+            model: Optional[str] = None) -> AnalyzeResult:
     strategies = list(catalog.strategies.values())
     b = _boundary()
     messages = [
-        {"role": "system", "content": render("analyze.md", role=role, strategies=strategies)},
+        {"role": "system", "content": render("analyze.md", role=role, strategies=strategies,
+                                             scenario_context=scenario_context)},
         {"role": "user", "content": render("analyze_user.md", boundary=b, memory_text=memory_text,
                                            history_text=_scrub(format_history(history, role.name), b),
                                            user_text=_scrub(user_text, b), evidence=evidence,
@@ -56,13 +58,13 @@ def analyze(llm: LLMClient, *, catalog: Catalog, role: RoleCard, history: list[t
 def replan(llm: LLMClient, *, catalog: Catalog, role: RoleCard, history: list[tuple[str, str]],
            user_text: str, evidence: Optional[VoiceEvidence], perception: Perception,
            pinned_strategy: Optional[str] = None, extra_instruction: Optional[str] = None,
-           memory_text: str = "", model: Optional[str] = None) -> StrategyPlan:
+           memory_text: str = "", scenario_context: str = "", model: Optional[str] = None) -> StrategyPlan:
     strategies = list(catalog.strategies.values())
     perception_json = json.dumps(perception.model_dump(exclude={"corrected_by_user"}), ensure_ascii=False, indent=1)
     b = _boundary()
     messages = [
         {"role": "system", "content": render("replan.md", role=role, strategies=strategies,
-                                             pinned_strategy=pinned_strategy)},
+                                             pinned_strategy=pinned_strategy, scenario_context=scenario_context)},
         {"role": "user", "content": render("replan_user.md", boundary=b, memory_text=memory_text,
                                            history_text=_scrub(format_history(history, role.name), b),
                                            user_text=_scrub(user_text, b), evidence=evidence, perception=perception,

@@ -15,11 +15,10 @@ GUARD_ACTION_ZH = {"cleaned": "自动整理了不适合朗读的格式", "rewrit
 def instance_to_markdown(inst: Instance, catalog: Catalog, *, annotate: bool = True) -> str:
     role = inst.card
     scenario = catalog.scenarios.get(inst.scenario_id or "")
-    mode_name = {"strategy": "策略规划", "direct": "直接角色提示"}[inst.mode]
-    memory_name = {"layered": "分层记忆", "window": "仅最近原文（对照组）"}[inst.memory_mode]
+    memory_name = {"layered": "分层记忆", "window": "仅最近原文"}[inst.memory_mode]
     lines = [f"# {inst.label}", "",
              f"- 角色：{role.name}（{role.identity}）",
-             f"- 模式：{mode_name}；记忆：{memory_name}；TTS：`{inst.tts.engine}` / `{inst.tts.voice_id}`；"
+             f"- 记忆：{memory_name}；TTS：`{inst.tts.engine}` / `{inst.tts.voice_id}`；"
              f"配音导演：{inst.tts.director}",
              f"- 实例 ID：`{inst.id}`　创建时间：{inst.created_at}"]
     if inst.tags:

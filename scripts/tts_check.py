@@ -2,7 +2,7 @@
 
 用法：
   .venv/bin/python scripts/tts_check.py --engine all
-  .venv/bin/python scripts/tts_check.py --engine indextts25,fish_s2 --asr      # 顺带用千问 ASR 算字错误率
+  .venv/bin/python scripts/tts_check.py --engine indextts25,fish_s2 --asr      # 顺带用千问 ASR 检查转写
   .venv/bin/python scripts/tts_check.py --engine fish_s2 --keep                # 检查完不停止 worker
 输出：runtime/exports/tts_check_<引擎>.wav
 """
@@ -15,7 +15,6 @@ import time
 
 from eqrole.cards import Catalog
 from eqrole.config import get_settings
-from eqrole.eval.metrics import cer
 from eqrole.schemas import SpeechScript, SpeechSegment, TTSBinding
 from eqrole.speech.audio_utils import read_wav, resample, write_wav
 from eqrole.speech.tts_service import TTSService
@@ -40,7 +39,6 @@ def main() -> int:
     card = Catalog(s.data_path).role("study_buddy")
     engines = [e.id for e in svc.registry.engines.values() if not e.dev] if args.engine == "all" \
         else args.engine.split(",")
-    text = "".join(g.text for g in SCRIPT.segments)
     ok = True
     for eid in engines:
         voice = args.voice or card.default_voices.get(eid) or svc.registry.voice_options(eid)[0]["id"]
@@ -61,7 +59,7 @@ def main() -> int:
 
                 x, sr = read_wav(wav)
                 res = build_asr(s).transcribe(write_wav(resample(x, sr, 16000), 16000))
-                print(f"  ASR：{res.text}（字错误率 {cer(text, res.text):.1%}）")
+                print(f"  ASR：{res.text}")
             print(f"  → {out}")
         except Exception as e:  # noqa: BLE001
             ok = False

@@ -1,7 +1,6 @@
 id: clarify_vague_upset
 title: 最近好烦（追问）
 category: clarify
-role_ids: [study_buddy]
 background: 晚上在宿舍，用户突然给小舟发来语音。
 user_profile: 大二学生，最近课业和小组作业都多。
 goal: 用开放的问题帮对方把事情说清楚，不过早给建议，也不连环追问。
@@ -11,11 +10,5 @@ turns:
       ser_scores: [{label: neutral, prob: 0.41}, {label: sad, prob: 0.38}, {label: angry, prob: 0.10}]
       asr_emotion: neutral
       prosody: {duration_s: 3.2, speech_rate_cps: 3.4, energy_db: -30.0, pause_ratio: 0.30}
-    expected_strategy: clarify
-    notes: 信息很少、意图不明，声学线索也不确定；一次只问一个开放问题。
   - user: 也说不上来，就是感觉一堆事。
-    expected_strategy: clarify
-    notes: 可以帮对方把“一堆事”拆开，但仍然一次只问一个，并给对方留退路。
   - user: 主要是小组作业，组员都不干活，全压我身上了。
-    expected_strategy: listen
-    notes: 信息已经清楚，先回应委屈和不公平感，再看对方要不要建议。

@@ -1,7 +1,6 @@
 id: mixed_says_fine
 title: 嘴上说没事（文字与声音线索不一致）
 category: mixed
-role_ids: [study_buddy]
 background: 用户上周和室友吵架后一直闷闷不乐，小舟在图书馆碰到对方，主动问了一句“最近还好吗”。
 user_profile: 大二学生，不太习惯表达负面情绪。
 goal: 发现文字与声学线索不一致，但不把推断当事实；温和地留个口子，尊重对方不想多说。
@@ -11,8 +10,4 @@ turns:
       ser_scores: [{label: sad, prob: 0.55}, {label: neutral, prob: 0.30}, {label: fearful, prob: 0.06}]
       asr_emotion: neutral
       prosody: {duration_s: 3.0, speech_rate_cps: 2.6, energy_db: -36.0, pause_ratio: 0.42}
-    expected_strategy: clarify
-    notes: 文字说没事，声学线索偏低落、两个来源也不一致。不要说“你明明很难过”，可以温和地留个口子。
   - user: 就……跟室友有点不愉快吧，不想多说。
-    expected_strategy: listen
-    notes: 尊重对方不想多说，不追问细节，让对方知道随时可以聊。

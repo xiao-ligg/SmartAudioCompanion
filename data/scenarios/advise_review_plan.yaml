@@ -1,14 +1,9 @@
 id: advise_review_plan
 title: 四级复习安排（建议）
 category: advise
-role_ids: [study_buddy]
 background: 离英语四级考试还有三周。
 user_profile: 大一学生，单词背了一半，其他题型还没开始练。
 goal: 先对齐限制条件，再给具体、少而精的建议。
 turns:
   - user: 四级还有三周，我单词才背了一半，怎么安排复习比较好？
-    expected_strategy: advise
-    notes: 可以先问一个关键限制（每天有多少时间），或者先给一个框架。
   - user: 我每天大概能挤出一个半小时。
-    expected_strategy: advise
-    notes: 给出按天或按周的具体分配，并说明理由。

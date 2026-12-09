@@ -7,8 +7,11 @@ from __future__ import annotations
 
 import json
 import re
+from copy import copy
+from functools import cached_property
 from typing import Any, Optional, Protocol, TypeVar
 
+from openai import APIConnectionError, APIStatusError
 from pydantic import BaseModel, ValidationError
 
 from ..config import Settings
@@ -19,6 +22,10 @@ Message = dict[str, Any]
 
 class LLMError(RuntimeError):
     pass
+
+
+class LLMUnavailable(LLMError):
+    """上游服务暂时无法完成请求，可以重试。"""
 
 
 class ContentBlocked(LLMError):
@@ -35,7 +42,8 @@ def as_content_blocked(err: Exception) -> Optional[ContentBlocked]:
     body = getattr(err, "body", None)
     text = str(err)
     if isinstance(body, dict):
-        code = code or body.get("code") or (body.get("error") or {}).get("code")
+        nested = body.get("error")
+        code = code or body.get("code") or (nested.get("code") if isinstance(nested, dict) else None)
         text += " " + json.dumps(body, ensure_ascii=False)
     if code != "data_inspection_failed" and "data_inspection_failed" not in text \
             and "inappropriate content" not in text:
@@ -92,11 +100,21 @@ class QwenClient:
         from openai import OpenAI
 
         self.settings = settings
+        self.json_token_limit: Optional[int] = None
         self.client = OpenAI(
             api_key=settings.dashscope_api_key,
             base_url=settings.dashscope_base_url,
             timeout=settings.llm_timeout_s,
         )
+
+    @cached_property
+    def dialogue(self) -> "QwenClient":
+        # 同一个连接池。交互请求自行决定是否切换模型，不叠加 SDK 的两次重试。
+        client = copy(self)
+        client.client = self.client.with_options(max_retries=0, timeout=min(
+            self.settings.dialogue_timeout_s, self.settings.llm_timeout_s))
+        client.json_token_limit = 1800
+        return client
 
     def _extra(self) -> dict:
         return {"enable_thinking": self.settings.llm_enable_thinking}
@@ -114,6 +132,11 @@ class QwenClient:
             blocked = as_content_blocked(e)
             if blocked is not None:
                 raise blocked from e
+            if isinstance(e, APIConnectionError) or (isinstance(e, APIStatusError) and
+                                                      (e.status_code in (408, 429) or e.status_code >= 500)):
+                raise LLMUnavailable("千问暂时没有响应，请稍后重试。") from e
+            if isinstance(e, APIStatusError):
+                raise LLMError(f"千问服务拒绝了请求（HTTP {e.status_code}）。") from e
             raise
 
     def chat(self, messages: list[Message], *, model: Optional[str] = None,
@@ -136,5 +159,6 @@ class QwenClient:
             messages=messages,
             temperature=temperature,
             response_format={"type": "json_object"},
+            **({"max_tokens": self.json_token_limit} if self.json_token_limit else {}),
         )
         return extract_json(resp.choices[0].message.content or "")

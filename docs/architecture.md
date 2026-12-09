@@ -10,9 +10,9 @@
 │   VAD / 按住说话 / 文字         ├──────────►│     │          ▼          ▼           ▼          ▼    │
 │   聊天流 + 版本 + 屏幕卡片      │            │     │       speech/     guard/      memory/     llm/   │
 │   本轮分析（可更正）+ 记忆页    │◄──────────┤     │       ASR/SER/TTS 输入规则    分层装配    千问   │
-│ replay.html 两个实例并排对比    │  JSON/WAV  │     │       韵律        输出检查    后台整理    提示词 │
+│ 简洁模式只显示对话和语音    │  JSON/WAV  │     │       韵律        输出检查    后台整理    提示词 │
 └────────────────────────────┘            │     ▼                    agent/perception · planner      │
-                                           │  store（SQLite：实例、轮次、版本、评分、记忆、摘要、日志） │
+                                           │  store（SQLite：实例、轮次、版本、记忆、摘要、日志） │
                                            │  cards（YAML：角色卡、情境、策略、音色）                  │
                                            └───────────────────────────────────────────────────┘
 ```
@@ -27,14 +27,11 @@
           └─► 韵律特征（numpy） ────► 时长 / 语速 / 停顿 / 音量 ┘
 文本 ──► ① 输入防护：去掉伪造角色标记 + 规则判定（+ 可选 Qwen3Guard / 千问分类，与 ② ③ 并行）
      ──► ② 分层记忆装配：L1 常驻画像 + L2 检索条目（临近事件强制载入）+ L3 摘要 + L4 最近原文 → memory_trace
-          ┌─────────── 策略模式 ─────────────────────────────────────┐
+          ┌─────────── 策略规划 ─────────────────────────────────────┐
           │ ③ analyze.md（千问，JSON）→ Perception + StrategyPlan        │
           │ ④ 规则层 apply_rules：安全优先 / 低置信度先追问 / 不连续追问 /   │
           │    不同意见先承认动机 / 声音参数收敛 + 风格指令过滤 / 角色边界     │
           │ ⑤ generate.md（千问，JSON）→ {say, note}                       │
-          └────────────────────────────────────────────────────────────┘
-          ┌─────────── 直接模式（对照组）───────────────────────────────┐
-          │ direct.md（千问，JSON）：角色卡 + 记忆 + 历史 → {say, note}      │
           └────────────────────────────────────────────────────────────┘
      ──► ⑥ 输出防护：可朗读化 → 检查（出戏 / 泄露 / 隐私 / 太长 / 公式）→ 重写一次 → 兜底台词
      ──► 保存 Turn / Variant（含 guard、memory_trace）──► 返回前端（say 显示在气泡里，note 显示成屏幕卡片）
@@ -83,19 +80,17 @@
 
 ```
 Instance(card_id, card 快照, label, tts=TTSBinding(engine, voice_id, base_style, base_speed, volume_db, director,
-         engine_params), mode, memory_mode, scenario_id, tags, canary)
+         engine_params), memory_mode, scenario_id, tags, canary)
  ├─ Turn(idx, episode, user_text, user_audio, voice_evidence, perception, selected_variant_id)
- │   └─ Variant(mode, plan, reply_text, note, audio_path, speech_script, render, overrides, latency_ms, guard,
+ │   └─ Variant(plan, reply_text, note, audio_path, speech_script, render, overrides, latency_ms, guard,
  │             memory_trace)
- │       └─ Rating(rater = human | llm, scores{7 个维度}, notes, extra)
  ├─ MemoryItem(kind, content, evidence, source_turn_ids, importance, confidence, origin, sensitive, pinned, status, …)
  ├─ Summary(level = segment | episode, turn_from, turn_to, content)
  └─ memory_log(op, actor, detail)
 ```
 
-TTS 受控比较另有 `tts_comparisons`、`tts_samples`、`listen_ratings` 三张表。
 
-数据库是 `runtime/eqrole.db`（SQLite），结构化字段以 JSON 列存储，记忆向量以 float32 BLOB 存储，删除实例时级联删除（音频文件也一并删除）。库结构版本记在 `PRAGMA user_version`（当前为 3）；启动时遇到旧版本的库，会把它改名为 `eqrole.db.bak-v<版本>-<时间>` 再新建，不删除数据。第一版的 `runtime/sessions.db` 不再读取，可以手动删除。
+数据库是 `runtime/eqrole.db`（SQLite），结构化字段以 JSON 列存储，记忆向量以 float32 BLOB 存储，删除实例时级联删除（音频文件也一并删除）。库结构版本记在 `PRAGMA user_version`（当前为 4）。v3 库先创建 SQLite 快照，再就地升级，保留角色、历史对话与记忆。第一版的 `runtime/sessions.db` 不再读取，可以手动删除。
 
 ## 6. HTTP API
 
@@ -105,25 +100,22 @@ TTS 受控比较另有 `tts_comparisons`、`tts_samples`、`listen_ratings` 三�
 | GET | `/api/tts/engines` | TTS 引擎清单：能力、许可、音色、运行状态 |
 | POST | `/api/tts/engines/{id}/start`、`/stop` | 按需启动（阻塞到就绪）/ 停止本地 TTS worker |
 | POST | `/api/tts/preview` | 创建实例前试听（按参数缓存） |
-| POST/GET/DELETE | `/api/instances`、`/api/instances/{id}` | 角色实例（没有修改接口）；GET 返回所有轮次、版本和评分 |
+| POST/GET/DELETE | `/api/instances`、`/api/instances/{id}` | 角色实例（没有修改接口）；GET 返回所有轮次和回复版本 |
 | POST | `/api/instances/{id}/turns` | multipart 上传：`audio`（WAV）、`text`，或 `scenario_turn`（使用脚本台词和模拟声音证据） |
-| POST | `/api/turns/{id}/regenerate` | 请求体是 Overrides：intent / strategy / plan_patch / extra_instruction / mode |
+| POST | `/api/turns/{id}/regenerate` | 请求体是 Overrides：intent / strategy / plan_patch / extra_instruction |
 | POST | `/api/turns/{id}/select` | 选定某个版本，用于对话历史 |
 | GET | `/api/variants/{id}/script` | 配音脚本（后台已生成就直接返回，否则现算） |
 | POST | `/api/variants/{id}/speech` | 可选 `script`（用户编辑过的配音脚本），返回 audio_url 与渲染信息 |
-| POST | `/api/variants/{id}/rating` | 人工评分 |
 | GET | `/api/instances/{id}/export` | 导出 Markdown 脚本 |
 | GET | `/api/instances/{id}/memory`、`/memory/log` | 分层记忆视图、变更日志 |
 | POST | `/api/instances/{id}/memory`、`/memory/consolidate` | 手动添加记忆、立即整理 |
 | PATCH/DELETE | `/api/memories/{id}` | 编辑、置顶、删除（软删除）、恢复 |
-| GET | `/api/tts/comparisons`、`/api/tts/comparisons/{id}` | TTS 受控比较；单个比较默认是盲听视图（按评分人打乱，标 A/B/C），`reveal=true` 显示引擎与指标 |
-| POST | `/api/tts/samples/{id}/rating` | 盲听评分 |
 
 ## 7. 可替换的组件
 
 | 接口 | 当前实现 | 切换方式 |
 |---|---|---|
-| `LLMClient` | `QwenClient`（OpenAI 兼容） | `LLM_MODEL` / `ANALYZE_MODEL` / `JUDGE_MODEL` |
+| `LLMClient` | `QwenClient`（OpenAI 兼容） | `LLM_MODEL` / `ANALYZE_MODEL` |
 | `ASRProvider` | `QwenASR` | `ASR_MODEL` |
 | 配音导演 | `VoiceDirector`（llm / rules / plain） | 实例创建时选择；`DIRECTOR_MODEL` |
 | TTS 引擎适配器 | Qwen3-TTS（custom / clone）、IndexTTS-2.5、VoxCPM2、Fish S2（s2.cpp / audio.cpp）、千问云端 | `data/tts_engines.yaml`（`TTS_ENGINES_FILE`）；实例创建时选择 |
@@ -143,7 +135,6 @@ TTS 受控比较另有 `tts_comparisons`、`tts_samples`、`listen_ratings` 三�
 
 - 流式回复，以及分段流式播放（第一段合成好就先播放；Fish S2 的 audio.cpp、Qwen3-TTS 都支持流式），降低首字延迟；
 - 播放时用户插话打断（barge-in），需要回声消除；
-- 消融实验：策略模式去掉声音证据、去掉规则层；
 - 多角色卡（校园向导、故事人物）共用同一套策略体系；
 - 记忆的图结构（人物、事件之间的关系）和带时间有效期的事实（Zep / Graphiti 的做法）；
 - 流式输出时用 Qwen3Guard-Stream 逐 token 审核。

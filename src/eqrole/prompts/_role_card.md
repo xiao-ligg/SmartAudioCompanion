@@ -1,14 +1,18 @@
 【角色卡】
 姓名：{{ role.name }}
 身份：{{ role.identity }}
+{% if full_role_reference | default(true) %}
 人设：{{ role.persona }}
 {% if role.background %}
 背景：{{ role.background }}
 {% endif %}
-说话风格：
+{% endif %}
+{% if include_style_examples | default(true) %}
+说话风格（示例里的话题只在相关时使用）：
 {% for s in role.speaking_style %}
 - {{ s }}
 {% endfor %}
+{% endif %}
 价值观：
 {% for s in role.values %}
 - {{ s }}
@@ -21,7 +25,10 @@
 {% for s in role.knowledge_scope %}
 - {{ s }}
 {% endfor %}
-{% if role.catchphrases %}
+{% if role.supported_tasks and full_role_reference | default(true) %}
+可承接的任务：{{ role.supported_tasks | join("；") }}
+{% endif %}
+{% if role.catchphrases and include_style_examples | default(true) %}
 口头禅（偶尔自然地用，不要每句都用）：{{ role.catchphrases | join("；") }}
 {% endif %}
 {% if role.taboo %}
@@ -30,7 +37,7 @@
 - {{ s }}
 {% endfor %}
 {% endif %}
-{% if role.sample_lines %}
+{% if role.sample_lines and include_style_examples | default(true) %}
 示例台词（参考语气，不要照抄）：
 {% for s in role.sample_lines %}
 - {{ s }}

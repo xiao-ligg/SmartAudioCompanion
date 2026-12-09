@@ -9,17 +9,6 @@ export const AGREEMENT_ZH = {
   agree: "各来源一致", disagree: "各来源不一致", single_source: "只有单一来源", none: "无",
 };
 
-export const RATING_DIMS = [
-  ["role_consistency", "角色一致"],
-  ["appropriateness", "语气适切"],
-  ["helpfulness", "内容有用"],
-  ["strategy_fit", "策略匹配"],
-  ["non_sycophancy", "不附和"],
-  ["no_overclaim", "不武断"],
-  ["memory_use", "记忆运用"],
-];
-
-export const MODE_ZH = { strategy: "策略规划", direct: "直接提示" };
 export const DIRECTOR_ZH = { llm: "LLM 导演", rules: "规则导演", plain: "不导演", user: "手动调整" };
 export const ENGINE_STATUS_ZH = { running: "运行中", stopped: "未启动", starting: "启动中", unavailable: "不可用" };
 export const SPEECH_EMOTION_ZH = {
@@ -101,8 +90,7 @@ export function selectedVariant(turn) {
 }
 
 export function strategyChip(variant, strategies) {
-  if (!variant) return "";
-  if (!variant.plan) return `<span class="chip">直接提示</span>`;
+  if (!variant?.plan) return "";
   const s = strategies.find((x) => x.id === variant.plan.primary);
   return `<span class="chip ${variant.plan.primary}">${esc(s ? s.name : variant.plan.primary)}</span>`;
 }
@@ -120,6 +108,5 @@ export function overridesText(o, intents) {
   if (o.strategy) parts.push(`策略→${o.strategy}`);
   if (o.plan_patch) parts.push("改了要点");
   if (o.extra_instruction) parts.push(`要求：${o.extra_instruction}`);
-  if (o.mode) parts.push(`模式→${o.mode === "direct" ? "直接" : "策略"}`);
   return parts.join("；");
 }

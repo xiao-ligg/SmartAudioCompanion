@@ -6,9 +6,17 @@ from functools import lru_cache
 from pathlib import Path
 from typing import Literal
 
+from pydantic import BaseModel, ConfigDict, Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
+
+
+class ModelControls(BaseModel):
+    model_config = ConfigDict(extra="forbid", from_attributes=True)
+    ser_provider: Literal["none", "emotion2vec"]
+    guard_provider: Literal["rules", "llm", "qwen3guard"]
+    input_rules: bool
 
 
 class Settings(BaseSettings):
@@ -23,11 +31,11 @@ class Settings(BaseSettings):
     dashscope_base_url: str = "https://dashscope.aliyuncs.com/compatible-mode/v1"
     dashscope_http_api_url: str = "https://dashscope.aliyuncs.com/api/v1"
     llm_model: str = "qwen-plus"
-    analyze_model: str = "qwen-flash"  # 感知与策略规划：实测比 qwen-plus 快约一倍（16s → 9s），策略判断一致
-    judge_model: str = "qwen3.8-max"  # 评审与生成用不同模型，减少自评偏好
+    analyze_model: str = "qwen-flash"  # 感知与策略规划
     asr_model: str = "qwen3-asr-flash"
     director_model: str = "qwen-flash"  # 配音导演：要快
     llm_timeout_s: float = 60.0
+    dialogue_timeout_s: float = Field(default=15.0, gt=0)  # 交互中每次对话模型调用的超时
     # 千问3 系列在非流式调用时需关闭思考模式
     llm_enable_thinking: bool = False
 
@@ -41,7 +49,7 @@ class Settings(BaseSettings):
     tts_show_dev_engines: bool = False  # 是否在界面上显示测试引擎（假音频）
     tts_default_engine: str = "qwen_cloud"  # 创建实例时没指定引擎就用它（开发机没有 GPU 也能用）
     director_async: bool = True  # 回复生成后在后台预先算好配音脚本
-    qwen_tts_model: str = "qwen3-tts-flash"  # 千问云端 TTS（开发与对照用）
+    qwen_tts_model: str = "qwen3-tts-flash"  # 千问云端 TTS
 
     # ---- 语音情绪识别 ----
     ser_provider: Literal["emotion2vec", "none"] = "none"
@@ -50,7 +58,8 @@ class Settings(BaseSettings):
     modelscope_cache: str = ""  # 非空时作为 MODELSCOPE_CACHE（模型下载缓存目录）
 
     # ---- 防护（提示词注入 / 输出检查）----
-    guard_provider: Literal["rules", "qwen3guard", "llm"] = "rules"  # 规则总是启用，这里选附加的模型审核
+    input_rules: bool = True
+    guard_provider: Literal["rules", "qwen3guard", "llm"] = "rules"  # rules 表示不附加模型审核
     guard_model: str = "Qwen/Qwen3Guard-Gen-4B"  # 本地 Qwen3Guard（部署机 GPU）
     guard_device: str = "auto"
     guard_backend: Literal["transformers", "openai"] = "transformers"  # openai = llama.cpp / vLLM 兼容服务
@@ -62,7 +71,7 @@ class Settings(BaseSettings):
 
     # ---- 记忆 ----
     memory_model: str = "qwen-plus"  # 记忆抽取 / 摘要 / 反思
-    memory_async: bool = True  # 记忆整理在后台线程执行（测试与评测设为 False）
+    memory_async: bool = True  # 记忆整理在后台线程执行（同步测试设为 False）
     embed_provider: Literal["dashscope", "none"] = "dashscope"  # none 或未配置 Key 时退回字符二元组向量
     embed_model: str = "text-embedding-v4"
     embed_dim: int = 512
@@ -81,7 +90,7 @@ class Settings(BaseSettings):
     web_dir: Path = PROJECT_ROOT / "web"
 
     # ---- 对话 ----
-    history_turns: int = 8  # window 记忆模式（对照组）送入 LLM 的历史轮数
+    history_turns: int = 8  # window 记忆模式送入 LLM 的历史轮数
     timezone: str = "Asia/Shanghai"  # 记忆里的“今天”“距今 N 天”按这个时区计算
 
     def _abs(self, p: Path) -> Path:

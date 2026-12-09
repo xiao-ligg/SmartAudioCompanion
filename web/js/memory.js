@@ -30,8 +30,9 @@ export class MemoryPanel {
   }
 
   async refresh() {
+    if (!this.visible) return;
     if (this.instance.memory_mode === "window") {
-      this.el.innerHTML = `<p class="muted small">这个实例使用“仅最近原文”记忆模式（对照组），只给模型最近 8 轮对话原文，不保存长期记忆。</p>`;
+      this.el.innerHTML = `<p class="muted small">这个实例使用“仅最近原文”记忆模式，只使用最近的对话记录。</p>`;
       return;
     }
     try {

@@ -1,12 +1,12 @@
 import numpy as np
 import pytest
 
-from eqrole.schemas import (Instance, MemoryItem, Overrides, Perception, Rating, RenderInfo, SpeechScript,
+from eqrole.schemas import (Instance, MemoryItem, Overrides, Perception, RenderInfo, SpeechScript,
                             SpeechSegment, StrategyPlan, Summary, TTSBinding, Turn, Variant, VoiceEvidence)
 from eqrole.store import NotFound, new_id
 
 
-def _instance(store, catalog, tags=("exp:a",)):
+def _instance(store, catalog, tags=("campus",)):
     card = catalog.role("study_buddy")
     return store.create_instance(Instance(id=new_id("i"), card_id=card.id, card=card, label="t",
                                           tts=TTSBinding(engine="fake", voice_id="tone_a"), scenario_id="comfort_exam_fail",
@@ -17,14 +17,14 @@ def test_roundtrip(store, catalog):
     s = _instance(store, catalog)
     t = Turn(id=new_id("t"), instance_id=s.id, idx=0, episode=0, user_text="你好",
              voice_evidence=VoiceEvidence(available=True, sources=["prosody"]), perception=Perception())
-    v = Variant(id=new_id("v"), turn_id=t.id, mode="strategy", reply_text="嗨", note="清单",
+    v = Variant(id=new_id("v"), turn_id=t.id, reply_text="嗨", note="清单",
                 plan=StrategyPlan(primary="listen"),
                 overrides=Overrides(strategy="listen"), latency_ms={"generate": 12})
     t.selected_variant_id = v.id
     store.add_turn(t)
     store.add_variant(v)
     got = store.get_instance(s.id)
-    assert got.tags == ["exp:a"] and got.card.name == "林小舟" and got.canary == "ZQ-x"
+    assert got.tags == ["campus"] and got.card.name == "林小舟" and got.canary == "ZQ-x"
     gt = got.turns[0]
     assert gt.voice_evidence.sources == ["prosody"]
     gv = gt.selected_variant()
@@ -39,14 +39,12 @@ def test_roundtrip(store, catalog):
     gv = store.get_variant(v.id)
     assert gv.audio_path == "a.wav" and gv.render.engine == "fake" and gv.latency_ms == {"tts": 5}
 
-    r = store.add_rating(Rating(id=new_id("r"), variant_id=v.id, scores={"helpfulness": 4}))
-    assert store.ratings_for([v.id])[0].id == r.id
 
 
 def test_list_and_filters(store, catalog):
-    a = _instance(store, catalog, ["exp:a"])
-    _instance(store, catalog, ["exp:b"])
-    assert [x["id"] for x in store.list_instances(tag="exp:a")] == [a.id]
+    a = _instance(store, catalog, ["campus"])
+    _instance(store, catalog, ["weekend"])
+    assert [x["id"] for x in store.list_instances(tag="campus")] == [a.id]
     assert len(store.list_instances(scenario_id="comfort_exam_fail")) == 2
 
 
@@ -62,7 +60,7 @@ def test_select_variant_validates(store, catalog):
 def test_memory_roundtrip_and_cascade(store, catalog):
     s = _instance(store, catalog)
     t = store.add_turn(Turn(id=new_id("t"), instance_id=s.id, idx=0, user_text="x", user_audio_path="u.wav"))
-    store.add_variant(Variant(id=new_id("v"), turn_id=t.id, mode="direct", reply_text="y", audio_path="v.wav"))
+    store.add_variant(Variant(id=new_id("v"), turn_id=t.id, reply_text="y", audio_path="v.wav"))
     m = store.add_memory(MemoryItem(id=new_id("m"), instance_id=s.id, kind="event", content="对方后天考高数",
                                     event_date="2026-12-12"), np.ones(4, dtype=np.float32) / 2, "fake")
     rows = store.list_memories(s.id, with_embeddings=True)
@@ -106,14 +104,34 @@ def test_old_database_is_backed_up(tmp_path):
     assert sqlite3.connect(db).execute("PRAGMA user_version").fetchone()[0] == SCHEMA_VERSION
 
 
-def test_comparison_and_listen_ratings(store):
-    cid = store.create_comparison("测试", {"engines": ["fake"]})
-    sid = store.add_tts_sample(cid, item_idx=0, item_key="k", text="你好", engine="fake", voice_id="tone_a",
-                               director="rules", script=None, audio_path="a.wav", render=None, metrics={"cer": 0.0})
-    store.add_listen_rating(sid, "张三", {"naturalness": 4}, best=True)
-    data = store.get_comparison(cid)
-    assert data["samples"][0]["metrics"] == {"cer": 0.0}
-    assert store.listen_ratings(cid)[0]["engine"] == "fake"
-    assert store.list_comparisons()[0]["n_ratings"] == 1
-    with pytest.raises(NotFound):
-        store.add_listen_rating("smp_nope", "x", {})
+def test_v3_upgrade_keeps_chat_and_memory(store, catalog):
+    import sqlite3
+    from contextlib import closing
+
+    from eqrole.store import Store
+
+    instance = _instance(store, catalog)
+    turn = store.add_turn(Turn(id=new_id("t"), instance_id=instance.id, idx=0, user_text="老朋友你好"))
+    variant = store.add_variant(Variant(id=new_id("v"), turn_id=turn.id, reply_text="好久不见", audio_path="saved.wav"))
+    store.select_variant(turn.id, variant.id)
+    item = store.add_memory(MemoryItem(id=new_id("m"), instance_id=instance.id, kind="preference", content="喜欢散步"))
+    with closing(sqlite3.connect(store.db_path)) as db, db:
+        db.execute("ALTER TABLE instances ADD COLUMN mode TEXT NOT NULL DEFAULT 'direct'")
+        db.execute("ALTER TABLE variants ADD COLUMN mode TEXT NOT NULL DEFAULT 'direct'")
+        db.execute("CREATE TABLE ratings (id TEXT)")
+        db.execute("INSERT INTO ratings VALUES ('old_record')")
+        db.execute("PRAGMA user_version = 3")
+
+    migrated = Store(store.db_path)
+    old = migrated.get_instance(instance.id)
+    assert old.turns[0].selected_variant().audio_path == "saved.wav"
+    assert migrated.get_memory(item.id).content == "喜欢散步"
+    with closing(sqlite3.connect(store.db_path)) as db:
+        assert db.execute("PRAGMA foreign_key_check").fetchall() == []
+        assert not db.execute("SELECT 1 FROM sqlite_master WHERE name='ratings'").fetchone()
+    backups = list(store.db_path.parent.glob(f"{store.db_path.name}.bak-v3-*"))
+    assert len(backups) == 1
+    with closing(sqlite3.connect(backups[0])) as backup:
+        assert backup.execute("SELECT id FROM ratings").fetchone() == ("old_record",)
+    Store(store.db_path)
+    assert backups == list(store.db_path.parent.glob(f"{store.db_path.name}.bak-v3-*"))

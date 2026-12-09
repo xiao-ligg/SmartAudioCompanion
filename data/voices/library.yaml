@@ -1,7 +1,7 @@
 # 音色库：供克隆类引擎（Qwen3-TTS Base、IndexTTS-2.5、VoxCPM2、Fish S2）共用。
 # ref_audio 默认由 scripts/make_voices.py 用 Qwen3-TTS VoiceDesign 按 description 生成（合成音色，不涉及任何真人）；
 # 也可以换成自己的录音（需本人同意），ref_text 必须与录音内容逐字一致。
-# 所有克隆引擎使用同一个参考音频，比较时更公平。
+# 所有克隆引擎使用同一个参考音频。
 voices:
   - id: xiaozhou_f
     name: 小舟 · 清亮女声
@@ -20,4 +20,46 @@ voices:
     description: 二十岁左右的中国男大学生，普通话，声音普通自然，略带疲惫感
     ref_text: 我最近复习有点跟不上，高数作业也拖了好几天，心里挺烦的。
     ref_audio: refs/user_m.wav
+    source: voice_design
+  - id: radio_lan
+    name: 岚音 · 夜间电台
+    description: 成年女性，普通话，略低的柔和音区，咬字清楚，停顿舒缓，像在夜间电台近距离交谈
+    ref_text: 晚上好，窗外的雨刚停。今天的来信已经放在桌上，我们慢慢读。
+    ref_audio: refs/radio_lan.wav
+    source: voice_design
+  - id: guide_qiao
+    name: 乔木 · 明快向导
+    description: 年轻男性，明亮中高音，普通话，步调轻快，句尾干净有力，像陪新同学逛校园
+    ref_text: 欢迎来到校园，前面是图书馆。走过这条小路，就能看见钟楼了。
+    ref_audio: refs/guide_qiao.wav
+    source: voice_design
+  - id: mentor_shen
+    name: 沈老师 · 沉稳中低音
+    description: 中年男性，普通话，音色醇厚温润，语速稍慢，耐心而从容
+    ref_text: 先把你观察到的现象写下来。我们可以从一个小问题开始，一起找答案。
+    ref_audio: refs/mentor_shen.wav
+    source: voice_design
+  - id: storyteller_tao
+    name: 陶姨 · 故事讲述
+    description: 成熟女性，普通话，中音有细微沙感和笑意，有层次地讲故事，语气亲切
+    ref_text: 那年秋天，巷口的小书店换了一扇蓝门。故事就从这里开始了。
+    ref_audio: refs/storyteller_tao.wav
+    source: voice_design
+  - id: teammate_ke
+    name: 可可 · 活力队友
+    description: 年轻女性，明亮灵动的中高音，标准普通话，语速略快，像在给队友打气
+    ref_text: 我们今天已经往前走了一步。休息一会儿，再一起试试下一轮吧。
+    ref_audio: refs/teammate_ke.wav
+    source: voice_design
+  - id: little_ma
+    name: 小玛 · 活泼女声
+    description: 年轻的女声，活泼明亮的中高音，标准普通话，语速略快
+    ref_text: 看看冲浪板吧，有各种材质和花纹，颜色也很多哦。你的幸运色是什么？额，没有吗？那我给你挑一块好了！
+    ref_audio: refs/little_ma.wav
+    source: voice_design
+  - id: xiaoying
+    name: 小映 · 活泼女声
+    description: 富有感情的少年女声，语气深情的中高音，标准普通话，语速中等
+    ref_text: 北国风光，千里冰封，万里雪飘。望长城内外，惟余莽莽；大河上下，顿失滔滔。
+    ref_audio: refs/xiaoying.wav
     source: voice_design

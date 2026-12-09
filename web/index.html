@@ -3,58 +3,104 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>角色实例 · 高情商角色扮演助手</title>
+  <title>我的对话 · 语音陪伴</title>
   <link rel="stylesheet" href="css/style.css">
   <script type="module" src="js/home.js"></script>
 </head>
 <body>
 <header class="topbar">
-  <div class="brand">高情商角色扮演助手</div>
-  <div id="status" class="status"></div>
-  <nav><a href="index.html" class="active">角色实例</a><a href="replay.html">回放与对比</a><a href="listen.html">盲听评测</a></nav>
+  <div class="brand">语音陪伴</div>
+  <div data-advanced id="status" class="status"></div>
+  <label class="view-switch"><input id="view-toggle" type="checkbox" role="switch" aria-label="高级模式">
+    <span class="view-track" aria-hidden="true"></span><span id="view-label">简洁模式</span></label>
 </header>
 
 <main class="home">
+  <div class="studio-workspace">
+  <section class="instance-workspace">
   <div class="home-head">
     <div>
-      <h2>我的角色实例</h2>
-      <p class="muted small">从角色卡创建实例，创建时就确定音色和基础设定，之后不能修改。每个实例只有一条对话，有自己的记忆。同一张角色卡可以创建多个实例。</p>
+      <h2>我的对话</h2>
+      <p data-advanced class="muted small">从角色卡创建实例，创建时就确定音色和基础设定，之后不能修改。每个实例只有一条对话，有自己的记忆。同一张角色卡可以创建多个实例。</p>
     </div>
-    <button id="btn-new" class="btn primary">＋ 创建角色实例</button>
+    <button data-advanced id="btn-models" class="btn">模型与规则</button>
   </div>
-  <div class="home-filters">
-    <input id="f-tag" placeholder="按标签筛选，例如 exp:20261208">
-    <label class="check small"><input type="checkbox" id="f-exp"> 显示实验脚本生成的实例</label>
-  </div>
+  <div class="btn-row"><button data-advanced type="button" class="btn" id="btn-new-card">新建角色卡</button>
+    <button data-advanced type="button" class="btn" id="btn-new-scenario">新建情境</button>
+    <button id="btn-new" class="btn primary"><span data-advanced>创建角色实例</span><span data-simple>新对话</span></button></div>
   <div id="instance-grid" class="instance-grid"></div>
+  </section>
+  <aside data-advanced class="studio-panel" aria-labelledby="studio-heading">
+    <div class="studio-heading"><h3 id="studio-heading">千问创作助手</h3>
+      <button type="button" class="btn sm" id="studio-dismiss" hidden>关闭结果</button></div>
+    <div id="studio-chat" class="studio-chat" role="log" aria-live="polite"></div>
+    <form id="studio-form">
+      <label>生成内容 <select id="studio-kind"><option value="pair">角色卡和配套情境</option>
+        <option value="role">角色卡</option><option value="scenario">情境</option></select></label>
+      <label for="studio-prompt">创作要求</label>
+      <textarea id="studio-prompt" required maxlength="2400" rows="3" placeholder="例如：设计一位校园电台主持人，陪第一次上台的同学在后台聊聊。"></textarea>
+      <button class="btn primary" id="studio-send">生成并导入</button>
+    </form>
+  </aside>
+  </div>
 </main>
+
+<dialog id="scenario-dialog" class="dialog card-editor" aria-labelledby="scenario-heading">
+  <form id="scenario-form">
+    <h3 id="scenario-heading">新建情境</h3>
+    <label>情境名称 <input name="title" required maxlength="100"></label>
+    <label>主要策略 <select name="category"><option value="mixed">综合</option><option value="listen">倾听</option>
+      <option value="comfort">安慰</option><option value="clarify">追问</option><option value="advise">建议</option>
+      <option value="disagree">表达不同意见</option></select></label>
+    <label>背景 <textarea name="background"></textarea></label>
+    <label>对话目标 <input name="goal"></label>
+    <details><summary>添加参考台词（可选）</summary>
+      <label>每行一句 <textarea name="turns" rows="3" placeholder="这周要上台发言，我有点担心。"></textarea></label>
+    </details>
+    <p id="scenario-error" class="card-error" role="alert"></p>
+    <div class="btn-row dialog-actions"><button class="btn" type="button" id="scenario-cancel">取消</button>
+      <button class="btn primary" id="scenario-save">保存情境</button></div>
+  </form>
+</dialog>
+
+<dialog id="model-dialog" class="dialog card-editor" aria-labelledby="model-heading">
+  <form id="model-form">
+    <h3 id="model-heading">模型与规则</h3>
+    <label class="check"><input id="m-ser" type="checkbox"> 使用 emotion2vec 分析声音线索</label>
+    <label class="check"><input id="m-rules" type="checkbox"> 启用输入规则检查</label>
+    <label>附加模型审核 <select id="m-guard">
+      <option value="rules">关闭模型审核</option><option value="qwen3guard">本地 Qwen3Guard</option>
+      <option value="llm">云端千问分类</option></select></label>
+    <h4>本地语音合成</h4>
+    <p class="small muted">试听或合成回复时按需启动。也可以在这里手动加载或释放引擎。</p>
+    <div id="m-engines"></div>
+    <p id="m-message" role="status"></p>
+    <div class="btn-row dialog-actions"><button id="m-close" type="button" class="btn">关闭</button>
+      <button id="m-save" class="btn primary">保存设置</button></div>
+  </form>
+</dialog>
 
 <dialog id="create-dialog" class="dialog">
   <form id="create-form" method="dialog">
-    <h3>创建角色实例</h3>
+    <h3><span data-simple>选择对话伙伴</span><span data-advanced>创建角色实例</span></h3>
     <div class="dialog-grid">
       <div>
-        <label>角色卡 <select id="c-card"></select></label>
-        <div id="c-card-preview" class="role-card small"></div>
-        <label>实例名称 <input id="c-label" maxlength="40" placeholder="默认用角色名"></label>
-        <label>回应模式
-          <select id="c-mode">
-            <option value="strategy">策略规划（感知 → 策略 → 生成）</option>
-            <option value="direct">直接角色提示（对照组）</option>
-          </select>
-        </label>
-        <label>记忆模式
+        <label for="c-card">角色卡</label>
+        <select id="c-card"></select>
+        <div data-advanced id="c-card-preview" class="role-card small"></div>
+        <label data-advanced>实例名称 <input id="c-label" maxlength="40" placeholder="默认用角色名"></label>
+        <label data-advanced>记忆模式
           <select id="c-memory">
             <option value="layered">分层记忆（画像 + 长期条目 + 摘要 + 最近原文）</option>
-            <option value="window">仅最近原文（对照组，不保存长期记忆）</option>
+            <option value="window">仅最近原文（关闭长期记忆）</option>
           </select>
         </label>
         <label>情境（可选） <select id="c-scenario"><option value="">自由对话</option></select></label>
-        <label id="c-intro-row">初始信息（可选，会作为一条置顶记忆）
+        <label data-advanced id="c-intro-row">初始信息（可选，会作为一条置顶记忆）
           <textarea id="c-intro" maxlength="120" placeholder="例如：叫我阿宁，计算机专业大二"></textarea>
         </label>
       </div>
-      <div>
+      <div data-advanced>
         <label>TTS 引擎 <select id="c-engine"></select></label>
         <div id="c-engine-info" class="small muted"></div>
         <label>音色 <select id="c-voice"></select></label>
@@ -65,19 +111,50 @@
           <select id="c-director">
             <option value="llm">LLM 导演：按策略和语境逐段标注风格、情绪、停顿（推荐）</option>
             <option value="rules">规则导演：按策略查表、按标点分段</option>
-            <option value="plain">不导演：整句只用基础风格（基线）</option>
+            <option value="plain">不导演：整句只用基础风格</option>
           </select>
         </label>
         <details><summary class="small muted">高级参数（JSON，可选）</summary>
           <textarea id="c-params" placeholder='例如 {"temperature": 0.6}'></textarea></details>
         <div class="btn-row"><button type="button" class="btn" id="c-preview">试听</button>
           <span id="c-preview-state" class="small muted"></span></div>
-        <div class="lock-note"><b>注意：</b>创建后 TTS 引擎、音色、基础风格和配音导演都不能修改；想换就新建一个实例（这样评测时可以比较不同引擎的实例）。每一轮仍然可以在“配音脚本”里调整风格、语速和停顿后重新合成。</div>
+        <div class="lock-note">此音色将用于这段对话。每轮回复的风格、语速和停顿可在聊天时调整。</div>
       </div>
     </div>
     <div class="btn-row dialog-actions">
       <button type="button" class="btn" id="c-cancel">取消</button>
       <button type="submit" class="btn primary" id="c-submit" value="create">创建并开始对话</button>
+    </div>
+  </form>
+</dialog>
+
+<dialog id="card-dialog" class="dialog card-editor" aria-labelledby="card-heading">
+  <form id="card-form">
+    <h3 id="card-heading">新建角色卡</h3>
+    <label>创建方式
+      <select id="card-source"><option value="form">填写角色设定</option><option value="file">导入 YAML / JSON 文件</option></select>
+    </label>
+    <fieldset id="card-fields">
+      <label>角色名 <input name="name" maxlength="80" required placeholder="例如：陈汐"></label>
+      <label>身份 <input name="identity" maxlength="500" required placeholder="例如：校园广播站的学姐"></label>
+      <label>人设 <textarea name="persona" maxlength="4000" required placeholder="角色的性格，以及与对方相处的方式"></textarea></label>
+      <details><summary>更多设定（可选）</summary>
+        <label>角色背景 <textarea name="background"></textarea></label>
+        <label>说话风格（每行一条） <textarea name="speaking_style"></textarea></label>
+        <label>角色边界（每行一条） <textarea name="boundaries"></textarea></label>
+        <label>可承接的任务（选填，每行一条） <textarea name="supported_tasks" placeholder="例如：帮社员想徽章交换的措辞"></textarea></label>
+        <label>示例台词（每行一句，首句用于试听） <textarea name="sample_lines"></textarea></label>
+        <label>声音风格 <input name="voice_instruction" maxlength="40" placeholder="例如：语速舒缓，像深夜电台主持人"></label>
+      </details>
+    </fieldset>
+    <fieldset id="card-upload" hidden disabled>
+      <label>角色卡文件 <input type="file" name="file" accept=".yaml,.yml,.json" required></label>
+      <p class="small muted">使用 UTF-8 编码，最大 128 KB。必填字段为 name、identity 和 persona。</p>
+    </fieldset>
+    <p id="card-error" class="card-error" role="alert"></p>
+    <div class="btn-row dialog-actions">
+      <button type="button" class="btn" id="card-cancel">取消</button>
+      <button type="submit" class="btn primary" id="card-save">保存角色卡</button>
     </div>
   </form>
 </dialog>

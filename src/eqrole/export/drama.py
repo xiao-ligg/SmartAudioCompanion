@@ -1,7 +1,7 @@
 """有声短剧导出：把一个角色实例的对话（用户台词与角色回复）拼接成一段 WAV。
 
 - 用户台词：有原声用原声；没有（文字/脚本）则用实例的 TTS 引擎、换一个音色合成（引擎清单里的 user_voice，
-  或 --user-voice 指定），按情境 voice_hint 的情绪调整语气；
+  或 --user-voice 指定），使用该轮实际保存的声音线索调整语气；
 - 角色回复：用已合成的音频，没有则按该版本的配音脚本合成。
 """
 
@@ -24,7 +24,6 @@ EMOTION = {  # 声音提示的情绪 → (配音情绪, 风格描述)
 def build_drama(pipeline: Pipeline, instance_id: str, *, user_voice: Optional[str] = None, gap_s: float = 0.5,
                 out_path: Optional[Path] = None) -> Path:
     inst = pipeline.store.get_instance(instance_id)
-    sc = pipeline.catalog.scenarios.get(inst.scenario_id or "")
     audio_dir = pipeline.settings.audio_dir
     sr = pipeline.settings.tts_output_sr
     engine = pipeline.tts.registry.engine(inst.tts.engine)
@@ -38,8 +37,7 @@ def build_drama(pipeline: Pipeline, instance_id: str, *, user_voice: Optional[st
         if t.user_audio_path and (audio_dir / t.user_audio_path).exists():
             segments.append(read_wav((audio_dir / t.user_audio_path).read_bytes()))
         else:
-            line = sc.line(t.idx) if sc else None
-            hint = line.voice_hint if line else None
+            hint = t.voice_evidence
             emo = (hint.ser_scores[0].label if hint.ser_scores else hint.asr_emotion) if hint else None
             emotion, style = EMOTION.get(emo or "", ("neutral", "语气自然"))
             script = SpeechScript(director="plain", segments=[SpeechSegment(

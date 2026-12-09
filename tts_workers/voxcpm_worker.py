@@ -31,7 +31,7 @@ def main() -> None:
         from voxcpm import VoxCPM
 
         kwargs, _ = filter_kwargs(VoxCPM.from_pretrained, {"hf_model_id": args.model, "load_denoiser": False,
-                                                          "device": args.device})
+                                                          "device": args.device, "optimize": os.name != "nt"})
         holder["model"] = VoxCPM.from_pretrained(**kwargs)
 
     def synthesize(p: dict):

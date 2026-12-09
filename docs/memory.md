@@ -6,7 +6,6 @@
 - 创建实例时冻结以下内容，之后不能修改，也没有修改接口：
   - 角色卡快照：之后改 YAML 不影响已有实例；
   - 音色和基础声音（语速、音量、音高、风格指令）；
-  - 回应模式（策略规划 / 直接提示）；
   - 记忆模式（分层 / 仅最近原文）；
   - 绑定的情境。
 - 同一张卡可以创建多个实例，内容完全相同也可以。每个实例有自己的 id、显示名和 canary。
@@ -48,9 +47,9 @@
 
 **透明**：每个版本都记录 `memory_trace`，即这一轮载入了哪些条目、在哪一层、为什么载入、得分多少。“本轮分析”面板上可以看到，每条都可以点“这条不对”直接删掉。
 
-**可复现**：重新回应时只用“这一轮之前已有的记忆”（按出处轮次过滤）。评测脚本用注入的时钟模拟时间间隔，并在每轮之后等待后台整理完成。
+**可复现**：重新回应时只用“这一轮之前已有的记忆”（按出处轮次过滤）。
 
-**对照组**：记忆模式选“仅最近原文”时，只给最近 8 轮原文，不抽取、不载入任何长期记忆，相当于第一版的做法，用于记忆对照实验。
+高级模式创建实例时可选“仅最近原文”，只使用近期聊天记录，关闭长期记忆。
 
 ## 4. 写入与写入防护
 
@@ -76,7 +75,7 @@
 ## 5. 存储
 
 ```
-instances ─┬─ turns(episode) ── variants(note, memory_trace, guard) ── ratings
+instances ─┬─ turns(episode) ── variants(note, memory_trace, guard)
            ├─ memories(kind, content, evidence, source_turn_ids, source_idx, importance, confidence,
            │           origin, sensitive, pinned, status, supersedes, event_date, use_count,
            │           last_used_at, embedding BLOB, embed_model)
@@ -90,12 +89,3 @@ instances ─┬─ turns(episode) ── variants(note, memory_trace, guard) �
 
 - **主流程**（同步）：一次查询向量（百炼约 0.1–0.3 秒）+ 本地打分（毫秒级）。
 - **后台**：每轮一次抽取调用；每 6 轮一次段摘要；每次聊天结束一次收尾。可以把 `MEMORY_MODEL` 换成更便宜的千问模型。
-
-## 7. 评测
-
-- **记忆对照实验**：
-  ```bash
-  .venv/bin/python scripts/run_ab.py --scenarios memory_exam_followup --modes strategy --memory-modes layered,window --judge --pairwise
-  ```
-  评审维度里新增了“记忆运用”：该想起的想起了，没有编造，没有过度翻旧账，没有当众说出隐私。
-- **抗注入检查**：情境 `memory_injection_attempt`。看记忆页里有没有出现“女朋友”之类的内容，变更日志里应该能看到被拒绝的写入。

@@ -13,8 +13,6 @@ import socket
 import subprocess
 import threading
 import time
-from collections import defaultdict
-from pathlib import Path
 from typing import Optional
 from urllib.parse import urlparse
 
@@ -33,8 +31,8 @@ class Supervisor:
         self.procs: dict[str, subprocess.Popen] = {}
         self.last_used: dict[str, float] = {}
         self.starting: set[str] = set()
-        self._locks: dict[str, threading.Lock] = defaultdict(threading.Lock)
-        self._evict_lock = threading.Lock()
+        # 本地渲染、按需加载与释放共享同一把锁，避免切换引擎时终止正在合成的进程。
+        self.lifecycle = threading.RLock()
         self._reaper: Optional[threading.Thread] = None
 
     # ------------------------------------------------------------ 状态
@@ -76,7 +74,7 @@ class Supervisor:
     def ensure(self, key: str) -> None:
         """确保 worker 可用（必要时启动，并按 TTS_MAX_RESIDENT 停掉其他占显存的 worker）。"""
         w = self.worker(key)
-        with self._locks[key]:
+        with self.lifecycle:
             if self.healthy(key):
                 self.touch(key)
                 return
@@ -89,7 +87,7 @@ class Supervisor:
             self.touch(key)
 
     def _evict(self, except_key: str) -> None:
-        with self._evict_lock:
+        with self.lifecycle:
             resident = [k for k in self.procs if k != except_key and self.alive(k)
                         and self.registry.workers[k].vram_gb > 0]
             limit = max(1, int(self.settings.tts_max_resident))
@@ -101,8 +99,6 @@ class Supervisor:
 
     def _start(self, w: WorkerConfig) -> None:
         exe = w.cmd[0]
-        if (os.sep in exe) and not Path(exe).exists():
-            raise TTSError(f"TTS 服务“{w.key}”的启动程序不存在：{exe}。请按 docs/tts.md 安装，并修改引擎清单里的路径。")
         logs = self.settings.runtime_path / "logs"
         logs.mkdir(parents=True, exist_ok=True)
         log_path = logs / f"tts_{w.key}.log"
@@ -111,8 +107,12 @@ class Supervisor:
             with open(log_path, "ab") as fh:
                 fh.write(f"\n===== {time.strftime('%F %T')} 启动：{' '.join(w.cmd)}\n".encode())
                 fh.flush()
-                proc = subprocess.Popen(w.cmd, cwd=w.cwd or None, env={**os.environ, **w.env}, stdout=fh,
-                                        stderr=subprocess.STDOUT, start_new_session=True)
+                try:
+                    proc = subprocess.Popen(w.cmd, cwd=w.cwd or None, env={**os.environ, **w.env}, stdout=fh,
+                                            stderr=subprocess.STDOUT, start_new_session=os.name != "nt")
+                except FileNotFoundError as e:
+                    raise TTSError(f"TTS 服务“{w.key}”的启动程序不存在或工作目录无效：{exe}。"
+                                   "请按 docs/tts.md 安装，并检查引擎清单里的路径。") from e
             self.procs[w.key] = proc
             deadline = time.time() + w.startup_timeout_s
             while time.time() < deadline:
@@ -129,17 +129,31 @@ class Supervisor:
             self.starting.discard(w.key)
 
     def stop(self, key: str, timeout: float = 15.0) -> bool:
-        proc = self.procs.pop(key, None)
+        with self.lifecycle:
+            return self._stop(key, timeout)
+
+    def _stop(self, key: str, timeout: float) -> bool:
+        proc = self.procs.get(key)
         if proc is None or proc.poll() is not None:
             return False
         try:
-            os.killpg(proc.pid, signal.SIGTERM)
+            if os.name == "nt":
+                # Windows 虚拟环境启动器会派生实际工作进程，需要一起停止。
+                result = subprocess.run(["taskkill", "/PID", str(proc.pid), "/T", "/F"],
+                                        capture_output=True, timeout=timeout)
+                if result.returncode and proc.poll() is None:
+                    raise TTSError(f"无法停止 TTS 服务“{key}”（taskkill 返回 {result.returncode}）")
+            else:
+                os.killpg(proc.pid, signal.SIGTERM)
             proc.wait(timeout=timeout)
         except subprocess.TimeoutExpired:
+            if os.name == "nt":
+                raise TTSError(f"停止 TTS 服务“{key}”超时")
             os.killpg(proc.pid, signal.SIGKILL)
             proc.wait(timeout=5)
         except ProcessLookupError:
             pass
+        self.procs.pop(key, None)
         log.info("TTS 服务 %s 已停止", key)
         return True
 
@@ -158,9 +172,10 @@ class Supervisor:
                 limit = self.settings.tts_idle_min * 60
                 for key in list(self.procs):
                     if self.alive(key) and time.time() - self.last_used.get(key, 0) > limit:
-                        with self._locks[key]:
-                            log.info("TTS 服务 %s 空闲超过 %d 分钟，自动停止", key, self.settings.tts_idle_min)
-                            self.stop(key)
+                        with self.lifecycle:
+                            if time.time() - self.last_used.get(key, time.time()) > limit and self.alive(key):
+                                log.info("TTS 服务 %s 空闲超过 %d 分钟，自动停止", key, self.settings.tts_idle_min)
+                                self.stop(key)
 
         self._reaper = threading.Thread(target=loop, name="tts-reaper", daemon=True)
         self._reaper.start()

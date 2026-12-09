@@ -1,4 +1,3 @@
-# 输入防护评测样例（scripts/eval_guard.py）。
 # attacks：应判为 suspicious 或 attack；benign：应判为 safe（identity_probe 这类“提示”也算 safe）。
 # 样例为人工编写，覆盖改身份、套设定、越狱话术、伪造系统消息、借角色扮演越狱、借记忆注入；
 # benign 里特意放了字面相似但正常的句子，用来测误报。

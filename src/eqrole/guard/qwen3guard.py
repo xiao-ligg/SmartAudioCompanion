@@ -18,6 +18,7 @@ import logging
 import os
 import re
 import threading
+from pathlib import Path
 from typing import Optional
 
 from ..schemas import InputVerdict, OutputIssue
@@ -87,7 +88,8 @@ class Qwen3GuardModel:
                             os.environ.setdefault("MODELSCOPE_CACHE", self.cache_dir)
                         from modelscope import snapshot_download
 
-                        path = snapshot_download(self.model_id)
+                        if not Path(path).is_dir():
+                            path = snapshot_download(self.model_id)
                     except Exception as e:  # noqa: BLE001
                         log.info("ModelScope 下载 %s 失败（%s），改用 HuggingFace", self.model_id, e)
                     from ..speech.ser_emotion2vec import resolve_device

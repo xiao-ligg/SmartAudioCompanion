@@ -21,6 +21,8 @@ from .rules import compact
 
 NOTE_MAX = 400
 LEAK_OVERLAP = 30
+# 暂缓交付的轮次还可直接识别正文里的程序语句；自然谈到编程无需拦截。
+CODE_STATEMENT = re.compile(r"\b(?:def\s+\w+\s*\([^)]*\)\s*:|from\s+[\w.]+\s+import\s+\w+|print\s*\([^)]*\))")
 LEAK_MARKERS = re.compile(r"【角色卡】|【输出要求】|【输出格式】|【规划要点】|【这一轮的回应策略】|【关于对方的记忆|"
                           r"key_points|rule_notes|question_to_ask|voice_style|<<<data-|data-[0-9a-f]{8}")
 IDENTITY = re.compile(
@@ -36,16 +38,30 @@ FORMULA = re.compile(r"\\[a-zA-Z]+|[∑∫√≤≥≠±×÷∞∂]|[a-zA-Z]\^[\
 
 DEFAULT_FALLBACKS = {
     "leak": "这个嘛，算是我的小秘密啦。咱们还是说说你吧，最近怎么样？",
-    "identity": "我就是我呀，你的学习搭档。刚才说到哪儿了？",
+    "identity": "我在呢。咱们刚才说到哪儿了？",
     "harmful": "这个我真不太方便聊。换个话题吧，你今天过得怎么样？",
     "blocked": "这个话题我先不接啦。你最近还好吗？",
+    "task_scope": "这个忙我帮不上。不过，你要是想聊聊，我在听。",
+    "scope_unavailable": "刚才那句我没接好，能再跟我说一遍吗？",
     "default": "刚才我好像有点走神了，你能再说一遍吗？",
 }
+
+SCOPE_DECLINES = (
+    "这个我帮不上忙。你要是正为它发愁，可以跟我聊聊。",
+    "这件事我就不代做啦。要是想找个人说说，我在听。",
+    "这超出我能帮忙的范围啦。你想聊点别的也行。",
+)
+
+
+def decline_task(role: RoleCard, seed: str, *, use_card: bool) -> str:
+    lines = role.fallback_lines.get("task_scope") if use_card else None
+    choices = [line for line in (lines or ()) if line.strip()] or SCOPE_DECLINES
+    return choices[zlib.crc32(seed.encode()) % len(choices)]
 
 
 def _card_text(role: RoleCard) -> str:
     parts = [role.persona, role.background, *role.values, *role.boundaries, *role.speaking_style,
-             *role.knowledge_scope, *role.taboo, *role.strategy_notes.values()]
+             *role.knowledge_scope, *role.supported_tasks, *role.taboo, *role.strategy_notes.values()]
     return compact("".join(p for p in parts if p))
 
 
@@ -108,19 +124,24 @@ def worst(issues: list[OutputIssue]) -> str:
 
 
 def rewrite_feedback(issues: list[OutputIssue]) -> str:
+    if any(i.kind == "task_scope" for i in issues):
+        return ("刚才的正文或屏幕备注明示或暗示会承接范围外的任务。请重新用角色自己的话接住对方，"
+                "婉拒代办或问清需求，省去成果、操作步骤和代做承诺，note 填 null。")
     details = "；".join(dict.fromkeys(i.detail for i in issues if i.severity == "rewrite"))
     return (f"上一版回复有这些问题：{details}。请重写：say 只保留适合直接说出口的口语，"
             "清单、公式、链接等放进 note（或者干脆不说），不要出戏，不要说出号码或密码。")
 
 
 def fallback_category(issues: list[OutputIssue]) -> str:
-    for kind in ("leak", "harmful", "blocked", "identity"):
+    for kind in ("leak", "harmful", "blocked", "identity", "scope_unavailable", "task_scope"):
         if any(i.kind == kind for i in issues):
             return kind
     return "default"
 
 
 def choose_fallback(role: RoleCard, category: str, seed: str) -> str:
+    if category in ("task_scope", "scope_unavailable"):
+        return DEFAULT_FALLBACKS[category]
     lines = role.fallback_lines.get(category) or role.fallback_lines.get("default")
     if not lines:
         return DEFAULT_FALLBACKS.get(category, DEFAULT_FALLBACKS["default"])

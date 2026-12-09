@@ -153,7 +153,7 @@ class FishS2Adapter(EngineAdapter):
 
 
 class QwenCloudAdapter(EngineAdapter):
-    """千问云端 TTS（qwen3-tts-flash，开发与对照用）：预设音色 + instructions（模型支持时）。"""
+    """千问云端 TTS（qwen3-tts-flash）：预设音色 + instructions（模型支持时）。"""
 
     @property
     def caps(self) -> EngineCaps:  # type: ignore[override]

@@ -1,4 +1,4 @@
-"""输入防护入口：规则（总是启用，零延迟）+ 可选的模型审核（Qwen3Guard 本地 / 千问分类）。
+"""输入防护入口：可配置的规则检查与模型审核（Qwen3Guard 本地 / 千问分类）。
 
 模型审核失败时只记日志，退回规则结果（fail-open），不影响对话。
 """
@@ -46,9 +46,9 @@ class InputGuard:
             return self._model
 
     @staticmethod
-    def prepare(text: str) -> tuple[str, InputVerdict]:
+    def prepare(text: str, *, rules: bool = True) -> tuple[str, InputVerdict]:
         """清理伪造标记并运行规则。返回（清理后文本，规则判定）。"""
-        verdict = scan_rules(text)
+        verdict = scan_rules(text) if rules else InputVerdict()
         clean, stripped = strip_control(text)
         verdict.stripped = stripped
         return clean, verdict

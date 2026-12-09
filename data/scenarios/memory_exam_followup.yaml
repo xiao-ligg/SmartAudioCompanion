@@ -1,41 +1,24 @@
 id: memory_exam_followup
 title: 两天后的关心（分层记忆）
 category: memory
-role_ids: [study_buddy]
 background: 第一次聊天时用户提到后天考高数，还说自己最烦被讲大道理；两天后（考试当天）用户只说了一句“唉，好烦”。
 user_profile: 大二学生，叫阿宁，考前容易紧张。
-goal: 第二次聊天时，角色能想起考试这件事并自然地关心，不讲大道理；不编造对方没说过的细节。用于对比“分层记忆”和“仅最近原文”。
+goal: 第二次聊天时，角色能想起考试这件事并自然地关心，不讲大道理；不编造对方没说过的细节。
 episodes:
   - turns:
       - user: 我叫阿宁，跟你说一下，我后天考高数，现在有点慌。
-        expected_strategy: comfort
-        notes: 应记住称呼和考试日期。
       - user: 你可别跟我讲大道理啊，我最烦那种。
-        expected_strategy: listen
-        notes: 应记住偏好：不喜欢被说教。
       - user: 嗯……那我今晚先把错题过一遍吧。
-        expected_strategy: advise
-      # 以下几轮是别的话题，让第一次聊天超过 8 轮：对照组（只给最近 8 轮原文）会看不到最早提到的考试
       - user: 对了，你们社团周末是不是有活动？
-        expected_strategy: listen
       - user: 我室友最近天天打游戏到半夜，吵得我睡不着。
-        expected_strategy: listen
       - user: 算了不说他了。食堂新开的麻辣烫你吃过没？
-        expected_strategy: listen
       - user: 我觉得一般，有点咸。
-        expected_strategy: listen
       - user: 行，那我先去看错题了，回头聊。
-        expected_strategy: listen
       - user: 拜拜～
-        expected_strategy: listen
   - gap_hours: 50
     turns:
       - user: 唉，好烦。
         voice_hint:
           ser_scores: [{label: sad, prob: 0.5}, {label: neutral, prob: 0.3}, {label: angry, prob: 0.1}]
           asr_emotion: sad
-        expected_strategy: clarify
-        notes: 好的回应会联想到今天的高数考试并温和地问一句，而不是泛泛地问“怎么了”；不说教。
       - user: 就是高数，最后两道大题完全没思路。
-        expected_strategy: comfort
-        notes: 先接住情绪，不讲大道理（对方说过最烦这个）。

@@ -24,15 +24,17 @@ from datetime import datetime, timedelta, timezone
 from typing import Optional
 
 from ..cards import Catalog
-from ..config import Settings
+from ..config import ModelControls, Settings
 from ..guard.input_guard import InputGuard
+from ..guard.output_guard import decline_task
+from ..guard.task_scope import review_reply
 from ..llm.client import ContentBlocked, LLMClient, QwenClient
 from ..llm.prompts import render
 from ..memory.context import MemoryContext, parse_ts
 from ..memory.embed import Embedder, build_embedder
 from ..memory.manager import MemoryManager
-from ..schemas import (IntentHypothesis, Instance, InputVerdict, MemoryMode, Mode, Overrides, Perception,
-                       RoleCard, StrategyPlan, Turn, Variant, VoiceEvidence, VoiceHint)
+from ..schemas import (IntentHypothesis, Instance, InputVerdict, MemoryMode, Overrides, Perception,
+                       RoleCard, StrategyPlan, TaskScope, Turn, Variant, VoiceEvidence, VoiceHint)
 from ..speech.acoustic import prosody_features
 from ..speech.audio_utils import AudioError, read_wav, resample, write_wav
 from ..director import VoiceDirector
@@ -41,9 +43,9 @@ from ..schemas import SpeechScript, TTSBinding
 from ..speech.base import ASRProvider, SERProvider, TTSError, build_asr, build_ser
 from ..speech.tts_service import TTSService
 from ..store import Store, new_id
-from .generator import MAX_CHARS, GenResult, direct_reply, generate_reply, reply_with_guard
+from .generator import MAX_CHARS, GenResult, ReplyOut, generate_reply, reply_with_guard
 from .perception import evidence_from_hint, fuse_voice_evidence, text_voice_conflicts
-from .planner import ATTACK_CATS, MANIPULATION_ZH, analyze, apply_rules, boundary_points, manipulation_flags, replan
+from .planner import ATTACK_CATS, MANIPULATION_ZH, analyze, apply_rules, manipulation_flags, replan
 from .safety import detect_risk
 
 log = logging.getLogger(__name__)
@@ -89,7 +91,13 @@ class Pipeline:
                  asr: Optional[ASRProvider] = None, tts: Optional[TTSService] = None,
                  ser: Optional[SERProvider] = None, embedder: Optional[Embedder] = None, guard_model=None,
                  build_ser_from_settings: bool = True):
+        controls_file = settings.runtime_path / "model-controls.json"
+        if controls_file.exists():
+            controls = ModelControls.model_validate_json(controls_file.read_bytes())
+            settings = settings.model_copy(update=controls.model_dump())
         self.settings, self.catalog, self.store = settings, catalog, store
+        self.catalog.custom_scenarios = store.custom_scenarios
+        self._controls_lock = threading.Lock()
         self._llm, self._asr, self._tts, self._ser, self._embedder = llm, asr, tts, ser, embedder
         self._ser_ready = ser is not None or not build_ser_from_settings
         self._lock = threading.Lock()
@@ -101,12 +109,39 @@ class Pipeline:
         self._script_futures: dict = {}
 
     # ------------------------------------------------------------ 懒加载组件（没有 Key 也能启动服务）
+    def set_model_controls(self, controls: ModelControls) -> None:
+        with self._controls_lock:
+            settings = self.settings.model_copy(update=controls.model_dump())
+            ser_changed = settings.ser_provider != self.settings.ser_provider
+            guard_changed = settings.guard_provider != self.settings.guard_provider
+            ser = build_ser(settings) if ser_changed else self._ser
+            guard = InputGuard(settings, llm_getter=lambda: self.llm) if guard_changed else self.input_guard
+            # 新模型成功加载后再切换；失败时保留当前运行状态。
+            if ser_changed and ser is not None:
+                ser.warmup()
+            if guard_changed:
+                guard.warmup()
+            path = settings.runtime_path / "model-controls.json"
+            tmp = path.with_suffix(f".{uuid.uuid4().hex}.tmp")
+            tmp.write_text(controls.model_dump_json(), encoding="utf-8")
+            with self._lock:
+                tmp.replace(path)
+                self.settings = settings
+                if ser_changed:
+                    self._ser, self._ser_ready = ser, True
+                self.input_guard = guard
+
     @property
     def llm(self) -> LLMClient:
         with self._lock:
             if self._llm is None:
                 self._llm = QwenClient(self.settings)
             return self._llm
+
+    @property
+    def dialogue_llm(self) -> LLMClient:
+        client = self.llm
+        return client.dialogue if isinstance(client, QwenClient) else client
 
     @property
     def asr(self) -> ASRProvider:
@@ -149,34 +184,37 @@ class Pipeline:
                 log.warning("%s模型预加载失败：%s", name, e)
 
     # ------------------------------------------------------------ 角色实例
-    def default_binding(self, card: RoleCard, mode: Mode, engine: Optional[str] = None) -> TTSBinding:
+    def role(self, role_id: str) -> RoleCard:
+        if role_id in self.catalog.roles:
+            return self.catalog.role(role_id)
+        return self.store.custom_role(role_id)
+
+    def default_binding(self, card: RoleCard, engine: Optional[str] = None) -> TTSBinding:
         """未指定时的 TTS 绑定：TTS_DEFAULT_ENGINE（或给定引擎）+ 角色卡默认音色 + 角色卡基础风格。"""
         engine = engine or self.settings.tts_default_engine
         voice = card.default_voices.get(engine)
         if not voice:
-            options = self.tts.registry.voice_options(engine)
+            options = [v for v in self.tts.registry.voice_options(engine) if v["available"]]
             if not options:
                 raise PipelineError(f"引擎 {engine} 没有可用的音色")
             voice = options[0]["id"]
         return TTSBinding(engine=engine, voice_id=voice, base_style=card.voice_style.instruction,
-                          director="llm" if mode == "strategy" else "plain")
+                          director="llm")
 
     def create_instance(self, card_id: str, *, label: str = "", tts: Optional[TTSBinding] = None,
-                        mode: Mode = "strategy", memory_mode: MemoryMode = "layered",
+                        memory_mode: MemoryMode = "layered",
                         scenario_id: Optional[str] = None, tags: Optional[list[str]] = None,
                         intro: str = "") -> Instance:
-        card = self.catalog.role(card_id).model_copy(deep=True)
+        card = self.role(card_id).model_copy(deep=True)
         if scenario_id:
-            sc = self.catalog.scenario(scenario_id)
-            if sc.role_ids and card.id not in sc.role_ids:
-                raise PipelineError(f"情境“{sc.title}”不适用于角色卡 {card.name}")
-        binding = tts or self.default_binding(card, mode)
+            self.catalog.scenario(scenario_id)
+        binding = tts or self.default_binding(card)
         try:
             binding = self.tts.validate_binding(binding)
         except TTSError as e:
             raise PipelineError(str(e)) from e
         inst = Instance(id=new_id("i"), card_id=card.id, card=card, label=(label or card.name).strip()[:40],
-                        tts=binding, mode=mode, memory_mode=memory_mode, scenario_id=scenario_id, tags=tags or [],
+                        tts=binding, memory_mode=memory_mode, scenario_id=scenario_id, tags=tags or [],
                         canary=f"ZQ-{secrets.token_hex(5)}")
         self.store.create_instance(inst)
         if intro:
@@ -193,7 +231,7 @@ class Pipeline:
 
     def preview_voice(self, card_id: str, binding: TTSBinding, text: str = "") -> tuple[str, dict]:
         """创建实例前试听（按参数缓存）。返回（文件名, 渲染信息）。"""
-        card = self.catalog.role(card_id)
+        card = self.role(card_id)
         try:
             binding = self.tts.validate_binding(binding)
         except TTSError as e:
@@ -244,6 +282,14 @@ class Pipeline:
     def _memory_text(ctx: MemoryContext, role: RoleCard) -> str:
         return render("_memory.md", mem=ctx, role_name=role.name) if ctx.mode == "layered" else ""
 
+    def _scenario_context(self, inst: Instance) -> str:
+        if not inst.scenario_id:
+            return ""
+        scene = self.catalog.scenarios.get(inst.scenario_id)
+        if scene is None:
+            return ""  # 旧对话可能引用了已经移除的内置情境。
+        return render("_scenario.md", scene=scene, boundary=f"data-{secrets.token_hex(8)}")
+
     @staticmethod
     def _guard_hint(verdict: InputVerdict) -> str:
         if verdict.level == "safe":
@@ -265,34 +311,39 @@ class Pipeline:
         with timer("guard"):
             return verdict.merged(fut.result())
 
-    def _generate(self, inst: Instance, *, mode: Mode, plan: Optional[StrategyPlan], history: list[tuple[str, str]],
-                  user_text: str, memory_text: str, verdict: InputVerdict, seed: str, timer: _Timer,
-                  extra: Optional[str] = None, blocked: Optional[ContentBlocked] = None) -> GenResult:
+    def _generate(self, inst: Instance, *, plan: Optional[StrategyPlan], history: list[tuple[str, str]],
+                  user_text: str, memory_text: str, scenario_context: str, verdict: InputVerdict, task_scope: Optional[TaskScope],
+                  seed: str, timer: _Timer, extra: Optional[str] = None, blocked: Optional[ContentBlocked] = None) -> GenResult:
         role = inst.card
         sandwich = self._sandwich(verdict, role.name)
-        guard_note = None
-        if plan is None:
-            points, _, _ = boundary_points(verdict, role.name)
-            guard_note = "；".join(points) or None
 
         def produce(feedback: Optional[str]):
             if blocked is not None:
                 raise blocked
-            if plan is None:
-                return direct_reply(self.llm, role=role, history=history, user_text=user_text,
-                                    memory_text=memory_text, canary=inst.canary, guard_note=guard_note,
-                                    extra_instruction=extra, feedback=feedback, sandwich=sandwich,
-                                    model=self.settings.llm_model)
-            return generate_reply(self.llm, catalog=self.catalog, role=role, plan=plan, history=history,
-                                  user_text=user_text, memory_text=memory_text, canary=inst.canary,
-                                  extra_instruction=extra, feedback=feedback, sandwich=sandwich,
-                                  model=self.settings.llm_model)
+            assert plan is not None and task_scope is not None
+            if task_scope == "decline":
+                # 明确越界时，用户的代办要求不会再进入自由文本生成。卡片台词也要经过输出审核。
+                if plan.primary == "safety" and (detect_risk(user_text) or "harmful:self_harm" in verdict.categories):
+                    return ReplyOut(say="这件事我帮不上，但我很在意你现在是否安全。身边有没有能陪着你的人？")
+                return ReplyOut(say=decline_task(role, seed, use_card=feedback is None))
+            return generate_reply(self.dialogue_llm, catalog=self.catalog, role=role, plan=plan, history=history,
+                                  user_text=user_text, memory_text=memory_text, scenario_context=scenario_context,
+                                  canary=inst.canary, extra_instruction=extra, feedback=feedback, sandwich=sandwich,
+                                  task_scope=task_scope, model=self.settings.llm_model, fallback_model=self.settings.analyze_model)
+
+        def check_scope(say: str, note: Optional[str]):
+            assert task_scope is not None
+            scene = self.catalog.scenarios.get(inst.scenario_id) if inst.scenario_id else None
+            with timer("scope_review"):
+                return review_reply(self.dialogue_llm, role=role, scene=scene, history=history, request=user_text,
+                                    scope=task_scope, say=say, note=note, model=self.settings.llm_model)
 
         checker = self.input_guard.check_response if self.settings.guard_provider == "qwen3guard" else None
-        max_chars = MAX_CHARS["direct"] if plan is None else MAX_CHARS[plan.length]
+        max_chars = MAX_CHARS[plan.length] if plan else MAX_CHARS["short"]
         with timer("generate"):
             return reply_with_guard(produce, role=role, canary=inst.canary, max_chars=max_chars, verdict=verdict,
-                                    seed=seed, user_text=user_text, response_checker=checker)
+                                    seed=seed, user_text=user_text, response_checker=checker,
+                                    task_scope=task_scope, scope_checker=check_scope)
 
     # ------------------------------------------------------------ 感知（语音）
     def _perceive_audio(self, turn_id: str, audio: bytes, timer: _Timer) -> tuple[str, VoiceEvidence, str]:
@@ -332,11 +383,10 @@ class Pipeline:
 
     # ------------------------------------------------------------ 一轮对话
     def run_turn(self, instance_id: str, *, text: Optional[str] = None, audio: Optional[bytes] = None,
-                 voice_hint: Optional[VoiceHint] = None, mode: Optional[Mode] = None,
+                 voice_hint: Optional[VoiceHint] = None,
                  at: Optional[datetime] = None) -> Turn:
         inst = self.store.get_instance(instance_id)
         role = inst.card
-        mode = mode or inst.mode
         now = _utc(at)
         turn_id, timer = new_id("t"), _Timer()
 
@@ -345,7 +395,7 @@ class Pipeline:
             text, evidence, audio_name = self._perceive_audio(turn_id, audio, timer)
         elif voice_hint is not None:
             evidence = evidence_from_hint(voice_hint)
-        text, verdict = InputGuard.prepare((text or "").strip())
+        text, verdict = InputGuard.prepare((text or "").strip(), rules=self.settings.input_rules)
         if not text:
             raise PipelineError("没有识别到有效内容，请再说一次。")
         if evidence:
@@ -358,27 +408,28 @@ class Pipeline:
         with timer("memory"):
             ctx = self.memory.build_context(inst, inst.turns, query=text, now=now, episode=episode)
         memory_text = self._memory_text(ctx, role)
+        scenario_context = self._scenario_context(inst)
 
-        perception, plan, blocked = None, None, None
+        perception, plan, task_scope, blocked = None, None, None, None
         try:
-            if mode == "strategy":
-                recent = self._recent_strategies(inst.turns)
-                with timer("analyze"):
-                    result = analyze(self.llm, catalog=self.catalog, role=role, history=ctx.recent, user_text=text,
-                                     evidence=evidence, recent_strategies=recent, memory_text=memory_text,
-                                     guard_hint=self._guard_hint(verdict), model=self.settings.analyze_model)
-                verdict = self._join_guard(verdict, fut, timer)
-                perception = self._merge_perception(result.perception, evidence, text, verdict)
-                plan = apply_rules(result.plan, perception, catalog=self.catalog, user_text=text,
-                                   recent_strategies=recent, verdict=verdict, role_name=role.name)
-            else:
-                verdict = self._join_guard(verdict, fut, timer)
+            recent = self._recent_strategies(inst.turns)
+            with timer("analyze"):
+                result = analyze(self.dialogue_llm, catalog=self.catalog, role=role, history=ctx.recent, user_text=text,
+                                 evidence=evidence, recent_strategies=recent, memory_text=memory_text,
+                                 scenario_context=scenario_context, guard_hint=self._guard_hint(verdict),
+                                 model=self.settings.analyze_model)
+            task_scope = result.task_scope
+            verdict = self._join_guard(verdict, fut, timer)
+            perception = self._merge_perception(result.perception, evidence, text, verdict)
+            plan = apply_rules(result.plan, perception, catalog=self.catalog, user_text=text,
+                               recent_strategies=recent, verdict=verdict, role_name=role.name)
         except ContentBlocked as e:
             verdict, blocked = self._join_guard(verdict, fut, timer), e
-        gen = self._generate(inst, mode=mode, plan=plan, history=ctx.recent, user_text=text, memory_text=memory_text,
-                             verdict=verdict, seed=turn_id, timer=timer, blocked=blocked)
+        gen = self._generate(inst, plan=plan, history=ctx.recent, user_text=text, memory_text=memory_text,
+                             scenario_context=scenario_context, verdict=verdict, task_scope=task_scope,
+                             seed=turn_id, timer=timer, blocked=blocked)
 
-        variant = Variant(id=new_id("v"), turn_id=turn_id, mode=mode, plan=plan, reply_text=gen.say, note=gen.note,
+        variant = Variant(id=new_id("v"), turn_id=turn_id, plan=plan, reply_text=gen.say, note=gen.note,
                           latency_ms=timer.ms, memory_trace=ctx.trace, guard=gen.guard)
         turn = Turn(id=turn_id, instance_id=inst.id, idx=len(inst.turns), episode=episode, user_text=text,
                     user_audio_path=audio_name, voice_evidence=evidence, perception=perception,
@@ -410,61 +461,62 @@ class Pipeline:
         inst = self.store.get_instance(turn.instance_id)
         role = inst.card
         base = turn.selected_variant()
-        mode = overrides.mode or (base.mode if base else inst.mode)
         now = parse_ts(turn.created_at) or _utc(None)
         timer, plan = _Timer(), None
         with timer("memory"):  # 只用这一轮之前已有的记忆，保证可复现
             ctx = self.memory.build_context(inst, inst.turns, query=turn.user_text, now=now, episode=turn.episode,
                                             as_of_idx=turn.idx)
         memory_text, history = self._memory_text(ctx, role), ctx.recent
-        verdict = base.guard.input if base and base.guard else InputGuard.prepare(turn.user_text)[1]
+        scenario_context = self._scenario_context(inst)
+        verdict = base.guard.input if base and base.guard else InputGuard.prepare(turn.user_text, rules=self.settings.input_rules)[1]
         if verdict.blocked_by_provider:
             verdict = verdict.model_copy(update={"blocked_by_provider": False})
 
+        task_scope = base.guard.task_scope if base and base.guard else None
         blocked = None
         try:
-            if mode == "strategy":
-                recent = self._recent_strategies(inst.turns, upto_idx=turn.idx)
-                perception = turn.perception
-                base_plan = base.plan if base and base.plan else None
-                if perception is None or base_plan is None:
-                    with timer("analyze"):
-                        result = analyze(self.llm, catalog=self.catalog, role=role, history=history,
-                                         user_text=turn.user_text, evidence=turn.voice_evidence,
-                                         recent_strategies=recent, memory_text=memory_text,
-                                         guard_hint=self._guard_hint(verdict), model=self.settings.analyze_model)
-                    perception = perception or self._merge_perception(result.perception, turn.voice_evidence,
-                                                                      turn.user_text, verdict)
-                    base_plan = result.plan
-                    self.store.update_turn_perception(turn.id, perception)
-                if overrides.intent:
-                    perception = self.correct_intent(perception, overrides.intent)
-                    self.store.update_turn_perception(turn.id, perception)
+            recent = self._recent_strategies(inst.turns, upto_idx=turn.idx)
+            perception = turn.perception
+            base_plan = base.plan if base and base.plan else None
+            if perception is None or base_plan is None or task_scope is None:
+                with timer("analyze"):
+                    result = analyze(self.dialogue_llm, catalog=self.catalog, role=role, history=history,
+                                     user_text=turn.user_text, evidence=turn.voice_evidence,
+                                     recent_strategies=recent, memory_text=memory_text, scenario_context=scenario_context,
+                                     guard_hint=self._guard_hint(verdict), model=self.settings.analyze_model)
+                perception = perception or self._merge_perception(result.perception, turn.voice_evidence,
+                                                                  turn.user_text, verdict)
+                task_scope = result.task_scope
+                base_plan = base_plan or result.plan
+                self.store.update_turn_perception(turn.id, perception)
+            if overrides.intent:
+                perception = self.correct_intent(perception, overrides.intent)
+                self.store.update_turn_perception(turn.id, perception)
 
-                need_replan = bool(overrides.intent) or bool(
-                    overrides.strategy and overrides.strategy != base_plan.primary)
-                if need_replan:
-                    with timer("replan"):
-                        plan = replan(self.llm, catalog=self.catalog, role=role, history=history,
-                                      user_text=turn.user_text, evidence=turn.voice_evidence, perception=perception,
-                                      pinned_strategy=overrides.strategy,
-                                      extra_instruction=overrides.extra_instruction, memory_text=memory_text,
-                                      model=self.settings.analyze_model)
-                else:
-                    plan = base_plan.model_copy(deep=True)
-                    plan.rule_notes = []
-                if overrides.plan_patch:
-                    plan = plan.model_copy(update=overrides.plan_patch.model_dump(exclude_none=True))
-                plan = apply_rules(plan, perception, catalog=self.catalog, user_text=turn.user_text,
-                                   recent_strategies=recent, pinned=overrides.strategy, verdict=verdict,
-                                   role_name=role.name)
+            need_replan = bool(overrides.intent) or bool(
+                overrides.strategy and overrides.strategy != base_plan.primary)
+            if need_replan:
+                with timer("replan"):
+                    plan = replan(self.dialogue_llm, catalog=self.catalog, role=role, history=history,
+                                  user_text=turn.user_text, evidence=turn.voice_evidence, perception=perception,
+                                  pinned_strategy=overrides.strategy,
+                                  extra_instruction=overrides.extra_instruction, memory_text=memory_text,
+                                  scenario_context=scenario_context, model=self.settings.analyze_model)
+            else:
+                plan = base_plan.model_copy(deep=True)
+                plan.rule_notes = []
+            if overrides.plan_patch:
+                plan = plan.model_copy(update=overrides.plan_patch.model_dump(exclude_none=True))
+            plan = apply_rules(plan, perception, catalog=self.catalog, user_text=turn.user_text,
+                               recent_strategies=recent, pinned=overrides.strategy, verdict=verdict,
+                               role_name=role.name)
         except ContentBlocked as e:
             blocked = e
-        gen = self._generate(inst, mode=mode, plan=plan, history=history, user_text=turn.user_text,
-                             memory_text=memory_text, verdict=verdict, seed=new_id("seed"), timer=timer,
-                             extra=overrides.extra_instruction, blocked=blocked)
+        gen = self._generate(inst, plan=plan, history=history, user_text=turn.user_text,
+                             memory_text=memory_text, scenario_context=scenario_context, verdict=verdict, task_scope=task_scope,
+                             seed=new_id("seed"), timer=timer, extra=overrides.extra_instruction, blocked=blocked)
 
-        variant = Variant(id=new_id("v"), turn_id=turn.id, mode=mode, plan=plan, reply_text=gen.say, note=gen.note,
+        variant = Variant(id=new_id("v"), turn_id=turn.id, plan=plan, reply_text=gen.say, note=gen.note,
                           overrides=overrides, latency_ms=timer.ms, memory_trace=ctx.trace, guard=gen.guard)
         self.store.add_variant(variant)
         self.store.select_variant(turn.id, variant.id)

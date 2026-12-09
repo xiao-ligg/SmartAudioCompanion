@@ -66,8 +66,13 @@ class VoiceLibrary:
     def __init__(self, path: Path):
         self.path = Path(path)
         self.base = self.path.parent
-        data = yaml.safe_load(self.path.read_text(encoding="utf-8")) if self.path.exists() else {}
-        self.voices: dict[str, dict] = {v["id"]: v for v in (data or {}).get("voices", [])}
+        try:
+            data = yaml.safe_load(self.path.read_text(encoding="utf-8")) or {}
+            self.voices: dict[str, dict] = {v["id"]: v for v in data.get("voices", [])}
+        except FileNotFoundError:
+            self.voices = {}
+        except (OSError, UnicodeError, yaml.YAMLError, KeyError, TypeError, AttributeError) as exc:
+            raise TTSError(f"无法读取音色库 {self.path.name}，请检查文件和 voices 条目。") from exc
 
     def ref_path(self, voice: dict) -> Optional[Path]:
         ref = voice.get("ref_audio")
@@ -79,7 +84,7 @@ class VoiceLibrary:
     def available(self, voice_id: str) -> bool:
         v = self.voices.get(voice_id)
         p = self.ref_path(v) if v else None
-        return bool(p and p.exists())
+        return bool(p and p.is_file())
 
     def info(self) -> list[dict]:
         return [{"id": v["id"], "name": v.get("name", v["id"]), "description": v.get("description", ""),
@@ -115,7 +120,12 @@ class EngineRegistry:
                                              dev=bool(e.get("dev", False)), options=e.get("options") or {},
                                              presets=presets, library=bool(voices.get("library", False)),
                                              user_voice=e.get("user_voice"))
-        self.library = VoiceLibrary(library_file)
+        self.library_file = Path(library_file)
+
+    @property
+    def library(self) -> VoiceLibrary:
+        # 音色库可在运行期间编辑，每次列出或选择音色时读取当前文件。
+        return VoiceLibrary(self.library_file)
 
     def engine(self, engine_id: str) -> EngineConfig:
         try:
@@ -137,10 +147,11 @@ class EngineRegistry:
             if p["id"] == voice_id:
                 return VoiceRef(id=voice_id, name=p.get("name", voice_id), kind="preset",
                                 preset=p.get("preset", voice_id), description=p.get("description", ""))
-        if e.library and voice_id in self.library.voices:
-            v = self.library.voices[voice_id]
-            ref = self.library.ref_path(v)
-            if require_ref and not (ref and ref.exists()):
+        library = self.library if e.library else None
+        if library and voice_id in library.voices:
+            v = library.voices[voice_id]
+            ref = library.ref_path(v)
+            if require_ref and not (ref and ref.is_file()):
                 raise TTSError(f"音色 {voice_id} 还没有参考音频（{ref}），请先运行 scripts/make_voices.py 或放入录音")
             return VoiceRef(id=voice_id, name=v.get("name", voice_id), kind="library", ref_audio=ref,
                             ref_text=v.get("ref_text", ""), description=v.get("description", ""))
