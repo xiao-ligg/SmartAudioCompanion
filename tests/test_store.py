@@ -135,3 +135,25 @@ def test_v3_upgrade_keeps_chat_and_memory(store, catalog):
         assert backup.execute("SELECT id FROM ratings").fetchone() == ("old_record",)
     Store(store.db_path)
     assert backups == list(store.db_path.parent.glob(f"{store.db_path.name}.bak-v3-*"))
+
+
+def test_v4_database_gains_model_columns(store, catalog, tmp_path):
+    import sqlite3
+
+    from eqrole.schemas import LLMBinding
+    from eqrole.store import SCHEMA_VERSION, Store
+
+    inst = _instance(store, catalog)
+    t = store.add_turn(Turn(id=new_id("t"), instance_id=inst.id, idx=0, user_text="x"))
+    store.add_variant(Variant(id=new_id("v"), turn_id=t.id, reply_text="y", models={"understanding": "qwen-flash"}))
+    with sqlite3.connect(store.db_path) as conn:  # 退回 v4 结构
+        conn.execute("ALTER TABLE instances DROP COLUMN llm")
+        conn.execute("ALTER TABLE variants DROP COLUMN models")
+        conn.execute("PRAGMA user_version = 4")
+    reopened = Store(store.db_path)
+    got = reopened.get_instance(inst.id)
+    assert got.llm == LLMBinding() and got.turns[0].variants[0].models == {}
+    assert sqlite3.connect(store.db_path).execute("PRAGMA user_version").fetchone()[0] == SCHEMA_VERSION == 5
+    gem = reopened.create_instance(Instance(id=new_id("i"), card_id="study_buddy", card=inst.card, label="g",
+                                            tts=inst.tts, llm=LLMBinding(understanding="gemini")))
+    assert reopened.get_instance(gem.id).llm.understanding == "gemini"

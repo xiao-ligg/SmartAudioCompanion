@@ -16,7 +16,7 @@ from ..agent.pipeline import Pipeline
 from ..config import ModelControls
 from ..llm.client import chat_model
 from ..export.script import instance_to_markdown
-from ..schemas import INTENT_LABELS, MemoryMode, Overrides, RoleCard, Scenario, SpeechScript, TTSBinding
+from ..schemas import INTENT_LABELS, LLMBinding, MemoryMode, Overrides, RoleCard, Scenario, SpeechScript, TTSBinding
 
 router = APIRouter()
 MAX_UPLOAD = 10 * 1024 * 1024
@@ -53,6 +53,11 @@ def health(request: Request):
         "ser_provider": s.ser_provider,
         "guard_provider": s.guard_provider,
         "input_rules": s.input_rules,
+        # source=ui：使用界面保存的设置（runtime/model-controls.json），覆盖 .env；env 是 .env 里的值
+        "model_controls": {"source": _pl(request).controls_source, "env": _pl(request).env_controls.model_dump()},
+        # Gemini 只在创建实例时选用（演示与人工评测）；usage 是今天的调用次数和 token 数
+        "gemini": {"configured": bool(s.gemini_api_key), "model": s.gemini_model, "proxy": bool(s.gemini_proxy),
+                   "usage": _pl(request).gemini_usage.snapshot() if s.gemini_api_key else None},
         "embed_provider": s.embed_provider if s.dashscope_api_key else "hash",
         "memory": {"recent_turns": s.recent_turns, "episode_gap_min": s.episode_gap_min,
                    "segment_turns": s.segment_turns},
@@ -71,6 +76,16 @@ def update_model_controls(body: ModelControls, request: Request):
         _pl(request).set_model_controls(body)
     except (ImportError, RuntimeError, OSError, ValueError) as exc:
         raise HTTPException(503, f"模型设置未生效：{exc}") from exc
+    return health(request)
+
+
+@router.delete("/model-controls")
+def reset_model_controls(request: Request):
+    """恢复为 .env 的设置，并删除界面保存的设置。"""
+    try:
+        _pl(request).reset_model_controls()
+    except (ImportError, RuntimeError, OSError, ValueError) as exc:
+        raise HTTPException(503, f"模型设置未恢复：{exc}") from exc
     return health(request)
 
 
@@ -245,6 +260,7 @@ class InstanceIn(BaseModel):
     card_id: str
     label: str = ""
     tts: Optional[TTSBinding] = None
+    llm: Optional[LLMBinding] = None  # 各环节用千问还是 Gemini；不传则全部千问
     memory_mode: MemoryMode = "layered"
     scenario_id: Optional[str] = None
     tags: list[str] = []
@@ -261,7 +277,7 @@ def _instance_out(inst, with_turns: bool = True) -> dict:
 @router.post("/instances")
 def create_instance(body: InstanceIn, request: Request):
     pl = _pl(request)
-    inst = pl.create_instance(body.card_id, label=body.label, tts=body.tts,
+    inst = pl.create_instance(body.card_id, label=body.label, tts=body.tts, llm=body.llm,
                               memory_mode=body.memory_mode, scenario_id=body.scenario_id, tags=body.tags,
                               intro=body.intro)
     return _instance_out(inst, with_turns=False)

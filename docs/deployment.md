@@ -2,7 +2,9 @@
 
 ## 本项目的 Windows 本地部署
 
-在仓库目录运行 `.\.venv\Scripts\python.exe -m eqrole.server --host 127.0.0.1 --port 8000`，打开 `http://127.0.0.1:8000`。首页高级模式的“模型与规则”可设置输入规则、附加审核模型和声音情绪识别，也可以查看、加载和释放本地 TTS。网页设置保存在 `runtime/model-controls.json`，下次启动时优先读取。
+在仓库目录运行 `.\.venv\Scripts\python.exe -m eqrole.server --host 127.0.0.1 --port 8000`，打开 `http://127.0.0.1:8000`。首页高级模式的“模型与规则”可设置输入规则、附加审核模型和声音情绪识别，也可以查看、加载和释放本地 TTS。网页设置保存在 `runtime/model-controls.json`，下次启动时优先于 `.env` 读取；这时“模型与规则”里会提示设置来自界面，并提供“恢复为 .env 设置”（删除该文件），启动日志也会列出被覆盖的项。
+
+千问调用的超时：生成、口语编辑、范围审核用 `DIALOGUE_TIMEOUT_S`（默认 15 秒）；感知与策略规划输出最长、没有备用模型，单独用 `PLANNING_TIMEOUT_S`（默认 30 秒）。把 `ANALYZE_MODEL` 换成 qwen-plus 时，单次分析可能要 9–16 秒。
 
 本机的模型权重和独立推理环境位于 `runtime/deploy/`。`.env` 的 `TTS_ENGINES_FILE` 指向其中的 `tts_engines.yaml`，`VOICE_LIBRARY_FILE` 指向 `voices/library.yaml`。emotion2vec+ large 使用 CPU，Qwen3Guard-Gen-4B 使用 CUDA 和 4 位量化。Qwen3-TTS 的预设音色、克隆及 VoiceDesign 分别加载；IndexTTS-2.5 和 VoxCPM2 各有独立 Python 环境，Fish S2 Pro Q6 通过 s2.cpp 的 Vulkan 后端运行。使用时最多常驻一个本地 TTS，空闲五分钟后自动释放。
 
@@ -127,3 +129,13 @@ EMBED_PROVIDER=dashscope           # 记忆检索用 text-embedding-v4；没有 
 | ASR 报 400 | 单句音频需要小于 5 分钟、10 MB |
 | 回复变成一句兜底台词 | 打开“本轮分析 → 防护”查看原因：出戏、泄露，或者百炼内容安全拦截 |
 | 记忆页没有新内容 | 记忆在后台整理，稍等几秒再点“刷新”；仍然没有的话，查看服务日志和“变更日志”里被拒绝的写入 |
+
+## Gemini（可选，演示与人工评测用）
+
+创建实例时，“感知与策略规划”“生成回答”“记忆整理”三个环节可以各自选用 Gemini，默认全部千问。Gemini 用量有限，建议只在演示和人工评测的实例里选用；测试和日常管线用千问。口语编辑、范围审核、配音导演、ASR、TTS 始终不用 Gemini。
+
+1. 在 `.env` 填 `GEMINI_API_KEY`。国内部署机需要代理：填 `GEMINI_PROXY=http://127.0.0.1:端口`，它只作用于 Gemini 客户端，千问仍然直连（不要设置全局 `HTTPS_PROXY`，否则千问也会绕代理变慢）。
+2. 用 `.venv/bin/python scripts/smoke_test.py --gemini` 检查连通性、模型名和单次分析耗时（只发 1 次 Gemini 请求）。模型名以接口实际可用的为准，填到 `GEMINI_MODEL`。
+3. 可选设置 `GEMINI_DAILY_CALLS` 作为每日调用上限。“模型与规则”和对话页的状态栏显示今天的调用次数。
+
+Gemini 超时、额度用完或输出不合格时，这一轮改用同一环节的千问模型，并在分析面板和导出脚本中注明“Gemini 不可用，改用千问”，人工评测时可以剔除这些轮次。每个版本实际使用的模型记录在 `variant.models` 中。

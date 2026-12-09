@@ -13,19 +13,22 @@ import logging
 import threading
 from concurrent.futures import Future, ThreadPoolExecutor, wait
 from datetime import date, datetime, timedelta, timezone
-from typing import Callable, Optional
+from typing import Callable, Optional, TypeVar
 from zoneinfo import ZoneInfo
 
 import numpy as np
 
 from ..config import Settings
 from ..llm.client import LLMClient
+from ..llm.routing import call_with_fallback
 from ..schemas import MEMORY_KINDS, Instance, MemoryItem, Summary, Turn, now_iso
 from ..store import Store, new_id
 from .context import EVENT_ARCHIVE_DAYS, MemoryContext, MemoryReader, parse_ts, retention
 from .embed import Embedder
 from .extract import close_episode, date_text, extract_ops, summarize_segment
 from .write_guard import Source, check_op
+
+T = TypeVar("T")
 
 log = logging.getLogger(__name__)
 DEDUPE_SIM = 0.92
@@ -50,6 +53,10 @@ class MemoryManager:
     @property
     def reader(self) -> MemoryReader:
         return MemoryReader(self.settings, self.store, self._embedder_getter())
+
+    def _call(self, inst: Instance, fn: Callable[[str], T]) -> T:
+        """按实例的模型绑定调用记忆模型：选了 Gemini 时先用它，不可用则改用千问 MEMORY_MODEL（记日志）。"""
+        return call_with_fallback(self.settings, inst.llm, "memory", fn)[0]
 
     # ------------------------------------------------------------ 任务调度
     def _run(self, fn, *args) -> None:
@@ -139,9 +146,10 @@ class MemoryManager:
         now = parse_ts(turn.created_at) or datetime.now(timezone.utc)
         prev = [t for t in inst.turns if t.idx < turn.idx][-2:]
         similar = self._similar(inst.id, turn.user_text)
-        res = extract_ops(self._llm_getter(), role_name=inst.card.name, now_local=now.astimezone(self.tz),
-                          user_text=turn.user_text, context=[_pair(t) for t in prev], reply=_pair(turn)[1],
-                          similar=similar, model=self.settings.memory_model)
+        res = self._call(inst, lambda model: extract_ops(
+            self._llm_getter(), role_name=inst.card.name, now_local=now.astimezone(self.tz),
+            user_text=turn.user_text, context=[_pair(t) for t in prev], reply=_pair(turn)[1],
+            similar=similar, model=model))
         sources = [Source(t.id, t.idx, t.user_text) for t in [turn, *prev]]
         self._apply_ops(inst, res.ops, sources=sources, current_text=turn.user_text, actor="extractor",
                         turn_id=turn.id, now=now)
@@ -231,8 +239,9 @@ class MemoryManager:
             if len(chunk) < need and not ends_episode:
                 break
             prev = [s for s in self.store.list_summaries(inst.id) if s.level == "segment"]
-            text = summarize_segment(self._llm_getter(), role_name=inst.card.name, turns=[_pair(t) for t in chunk],
-                                     previous=prev[-1].content if prev else None, model=self.settings.memory_model)
+            text = self._call(inst, lambda model: summarize_segment(
+                self._llm_getter(), role_name=inst.card.name, turns=[_pair(t) for t in chunk],
+                previous=prev[-1].content if prev else None, model=model))
             if text:
                 vec, model = self._embed([text])
                 sm = Summary(id=new_id("sm"), instance_id=inst.id, level="segment", episode=ep,
@@ -262,9 +271,9 @@ class MemoryManager:
         tail = [t for t in turns if t.idx > covered][-12:]
         end = parse_ts(turns[-1].created_at) or datetime.now(timezone.utc)
         traits = [m for m in self.store.list_memories(inst.id, ("active",)) if m.kind in ("trait", "preference")]
-        res = close_episode(self._llm_getter(), role_name=inst.card.name, date=date_text(end.astimezone(self.tz)),
-                            turns=[_pair(t) for t in tail], segments=[s.content for s in segs], memories=traits,
-                            model=self.settings.memory_model)
+        res = self._call(inst, lambda model: close_episode(
+            self._llm_getter(), role_name=inst.card.name, date=date_text(end.astimezone(self.tz)),
+            turns=[_pair(t) for t in tail], segments=[s.content for s in segs], memories=traits, model=model))
         if res.summary.strip():
             vec, model = self._embed([res.summary])
             sm = Summary(id=new_id("sm"), instance_id=inst.id, level="episode", episode=episode,

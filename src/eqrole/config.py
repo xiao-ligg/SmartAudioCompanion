@@ -35,9 +35,19 @@ class Settings(BaseSettings):
     asr_model: str = "qwen3-asr-flash"
     director_model: str = "qwen-flash"  # 配音导演：要快
     llm_timeout_s: float = 60.0
-    dialogue_timeout_s: float = Field(default=15.0, gt=0)  # 交互中每次对话模型调用的超时
+    dialogue_timeout_s: float = Field(default=15.0, gt=0)  # 交互中生成、口语编辑、范围审核每次调用的超时
+    planning_timeout_s: float = Field(default=30.0, gt=0)  # 感知与策略规划：输出最长且没有备用模型，单独放宽
     # 千问3 系列在非流式调用时需关闭思考模式
     llm_enable_thinking: bool = False
+
+    # ---- Gemini（可选）：只在创建实例时选用，用于演示与人工评测；测试和日常管线用千问 ----
+    gemini_api_key: str = ""
+    gemini_base_url: str = "https://generativelanguage.googleapis.com/v1beta/openai/"  # OpenAI 兼容接口
+    gemini_proxy: str = ""  # 只给 Gemini 客户端用，例如 http://127.0.0.1:7890；千问保持直连
+    gemini_model: str = "gemini-4-hydrogen"
+    gemini_reasoning_effort: str = "low"  # 传给 reasoning_effort；留空则用模型默认
+    gemini_timeout_s: float = Field(default=45.0, gt=0)  # 经代理 + 思考，比千问慢
+    gemini_daily_calls: int = Field(default=0, ge=0)  # 每日调用上限，0 表示不限；超出后改用千问并标注
 
     # ---- TTS：本地多引擎（创建角色实例时选择，之后不可修改），见 docs/tts.md ----
     tts_engines_file: Path = PROJECT_ROOT / "data" / "tts_engines.yaml"  # 部署机可复制为 *.local.yaml 再修改

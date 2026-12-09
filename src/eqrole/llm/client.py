@@ -1,6 +1,6 @@
-"""千问 LLM 客户端（DashScope OpenAI 兼容接口）。
+"""LLM 客户端：千问（DashScope）与 Gemini，都走 OpenAI 兼容接口。
 
-pipeline 只依赖 LLMClient 协议，测试时可注入 FakeLLM。
+pipeline 只依赖 LLMClient 协议，测试时可注入 FakeLLM。按环节选哪家模型见 llm/routing.py。
 """
 
 from __future__ import annotations
@@ -94,6 +94,8 @@ def chat_model(llm: LLMClient, messages: list[Message], model_cls: type[T], *,
 
 
 class QwenClient:
+    name = "千问"
+
     def __init__(self, settings: Settings):
         if not settings.dashscope_api_key:
             raise LLMError("未配置 DASHSCOPE_API_KEY，请在 .env 中填写。")
@@ -107,14 +109,22 @@ class QwenClient:
             timeout=settings.llm_timeout_s,
         )
 
-    @cached_property
-    def dialogue(self) -> "QwenClient":
-        # 同一个连接池。交互请求自行决定是否切换模型，不叠加 SDK 的两次重试。
+    def _interactive(self, timeout_s: float) -> "QwenClient":
+        # 同一个连接池。交互请求自行决定是否切换模型或重试，不叠加 SDK 的两次重试。
         client = copy(self)
-        client.client = self.client.with_options(max_retries=0, timeout=min(
-            self.settings.dialogue_timeout_s, self.settings.llm_timeout_s))
+        client.client = self.client.with_options(max_retries=0, timeout=min(timeout_s, self.settings.llm_timeout_s))
         client.json_token_limit = 1800
         return client
+
+    @cached_property
+    def dialogue(self) -> "QwenClient":
+        """生成、口语编辑、范围审核。"""
+        return self._interactive(self.settings.dialogue_timeout_s)
+
+    @cached_property
+    def planning(self) -> "QwenClient":
+        """感知与策略规划（analyze / replan）。"""
+        return self._interactive(self.settings.planning_timeout_s)
 
     def _extra(self) -> dict:
         return {"enable_thinking": self.settings.llm_enable_thinking}
@@ -134,9 +144,9 @@ class QwenClient:
                 raise blocked from e
             if isinstance(e, APIConnectionError) or (isinstance(e, APIStatusError) and
                                                       (e.status_code in (408, 429) or e.status_code >= 500)):
-                raise LLMUnavailable("千问暂时没有响应，请稍后重试。") from e
+                raise LLMUnavailable(f"{self.name}暂时没有响应，请稍后重试。") from e
             if isinstance(e, APIStatusError):
-                raise LLMError(f"千问服务拒绝了请求（HTTP {e.status_code}）。") from e
+                raise LLMError(f"{self.name}服务拒绝了请求（HTTP {e.status_code}）。") from e
             raise
 
     def chat(self, messages: list[Message], *, model: Optional[str] = None,
@@ -162,3 +172,56 @@ class QwenClient:
             **({"max_tokens": self.json_token_limit} if self.json_token_limit else {}),
         )
         return extract_json(resp.choices[0].message.content or "")
+
+
+class GeminiClient(QwenClient):
+    """Gemini（OpenAI 兼容接口）。
+
+    - 只有它走 GEMINI_PROXY，千问保持直连；
+    - 思考模式在新模型上关不掉，用 reasoning_effort 压到 low；思考 token 计入输出上限，所以 JSON 不另设上限；
+    - 用量有限：每次请求前经 UsageMeter 计数，达到每日上限时抛出 QuotaExceeded（属于 LLMUnavailable）。
+    """
+
+    name = "Gemini"
+
+    def __init__(self, settings: Settings, *, meter=None, http_client=None):
+        if not settings.gemini_api_key:
+            raise LLMError("未配置 GEMINI_API_KEY，不能使用 Gemini。")
+        from openai import DefaultHttpxClient, OpenAI
+
+        if http_client is None and settings.gemini_proxy:
+            http_client = DefaultHttpxClient(proxy=settings.gemini_proxy)
+        self.settings, self.meter = settings, meter
+        self.json_token_limit: Optional[int] = None
+        # 不让 SDK 自动重试：每次请求都要计入用量；失败时由调用方改用千问。
+        self.client = OpenAI(api_key=settings.gemini_api_key, base_url=settings.gemini_base_url,
+                             timeout=settings.gemini_timeout_s, http_client=http_client, max_retries=0)
+
+    def _interactive(self, timeout_s: float) -> "GeminiClient":
+        client = copy(self)  # 经代理且带思考，统一用 GEMINI_TIMEOUT_S
+        client.client = self.client.with_options(max_retries=0, timeout=self.settings.gemini_timeout_s)
+        return client
+
+    def _extra(self) -> dict:
+        effort = self.settings.gemini_reasoning_effort.strip()
+        return {"reasoning_effort": effort} if effort else {}
+
+    def _headers(self) -> Optional[dict]:
+        return None
+
+    def _create(self, **kwargs):
+        if self.meter is not None:
+            self.meter.before_call()
+        resp = super()._create(**kwargs)
+        if self.meter is not None:
+            self.meter.record(getattr(resp, "usage", None))
+        return resp
+
+    def chat(self, messages: list[Message], *, model: Optional[str] = None,
+             temperature: float = 0.7, max_tokens: Optional[int] = None) -> str:
+        return super().chat(messages, model=model or self.settings.gemini_model, temperature=temperature,
+                            max_tokens=max_tokens)
+
+    def chat_json(self, messages: list[Message], *, model: Optional[str] = None,
+                  temperature: float = 0.3) -> dict:
+        return super().chat_json(messages, model=model or self.settings.gemini_model, temperature=temperature)

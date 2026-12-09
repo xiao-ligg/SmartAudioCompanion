@@ -28,6 +28,24 @@ export function capsText(caps) {
   return parts.join(" · ");
 }
 export const MEMORY_MODE_ZH = { layered: "分层记忆", window: "仅最近原文" };
+
+// 各环节的模型（实例创建时选定）。Gemini 用量有限，只在演示与人工评测的实例里选用。
+export const LLM_STAGE_ZH = { understanding: "感知与策略规划", generation: "生成回答", memory: "记忆" };
+export const usesGemini = (llm) => !!llm && Object.values(llm).includes("gemini");
+
+export function llmText(llm) {
+  const stages = Object.keys(LLM_STAGE_ZH).filter((k) => llm?.[k] === "gemini").map((k) => LLM_STAGE_ZH[k]);
+  return stages.length ? `Gemini：${stages.join("、")}；其余千问` : "千问";
+}
+
+// 本版本实际使用的模型；实例选了 Gemini 而这轮用的是千问，说明 Gemini 不可用、已改用千问
+export function modelRows(llm, models) {
+  return ["understanding", "generation"].filter((k) => models?.[k]).map((k) => {
+    const model = models[k];
+    const fellBack = llm?.[k] === "gemini" && !model.startsWith("gemini:");
+    return { stage: LLM_STAGE_ZH[k], model: model.replace(/^gemini:/, ""), fellBack };
+  });
+}
 export const MEMORY_KIND_ZH = {
   profile: "基本信息", preference: "偏好", trait: "性格推测", event: "事件", commitment: "约定", relationship: "共同经历",
 };

@@ -6,6 +6,7 @@
 
 用法：.venv/bin/python scripts/smoke_test.py [--engine qwen_cloud] [--voice Cherry] [--skip-tts] [--skip-ser]
 在部署机上可以用 --engine indextts25 等检查本地引擎（会按需启动 worker）。
+--gemini：只检查 Gemini（连通性、模型名、单次感知与策略规划的耗时），只发 1 次请求，不跑其余步骤。
 """
 
 from __future__ import annotations
@@ -53,17 +54,46 @@ def step(name):
     return deco
 
 
+def check_gemini(s, catalog, role) -> int:
+    from eqrole.llm.client import GeminiClient
+    from eqrole.llm.usage import UsageMeter
+
+    if not s.gemini_api_key:
+        print("未配置 GEMINI_API_KEY。")
+        return 2
+    print(f"Gemini：{s.gemini_model}  代理：{s.gemini_proxy or '无（直连）'}  思考强度：{s.gemini_reasoning_effort or '默认'}")
+    meter = UsageMeter(s.runtime_path / "gemini-usage.json", s.timezone, s.gemini_daily_calls)
+    client = GeminiClient(s, meter=meter).planning
+    text = "这周作业太多了，你能帮我弄一下吗"
+
+    @step("Gemini analyze（JSON 感知 + 策略）")
+    def do_analyze():
+        r = analyze(client, catalog=catalog, role=role, history=[], user_text=text, evidence=None,
+                    recent_strategies=[], model=s.gemini_model)
+        print("  任务范围：", r.task_scope, "| 策略：", r.plan.primary, "|", r.plan.rationale)
+        print("  意图：", [(i.label, i.confidence) for i in r.perception.intents])
+
+    do_analyze()
+    print("今日用量：", meter.snapshot())
+    for name, ok, info in results:
+        print(f"{'✓' if ok else '✗'} {name}：{info}")
+    return 0 if all(ok for _, ok, _ in results) else 1
+
+
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--skip-tts", action="store_true")
     ap.add_argument("--engine", default="qwen_cloud", help="TTS 引擎 id（见 data/tts_engines.yaml）")
     ap.add_argument("--voice", help="音色 id，默认取角色卡的 default_voices")
     ap.add_argument("--skip-ser", action="store_true")
+    ap.add_argument("--gemini", action="store_true", help="只检查 Gemini（1 次请求）")
     args = ap.parse_args()
 
     s = get_settings()
     catalog = Catalog(s.data_path)
     role = catalog.role("study_buddy")
+    if args.gemini:
+        return check_gemini(s, catalog, role)
     print(f"LLM={s.llm_model}  导演={s.director_model}  ASR={s.asr_model}  TTS={args.engine}  "
           f"SER={s.ser_provider}:{s.ser_model}")
     if not s.dashscope_api_key:
@@ -88,8 +118,9 @@ def main() -> int:
     @step("千问 generate（角色回复 + 输出防护）")
     def do_generate():
         gen = reply_with_guard(
-            lambda fb: generate_reply(llm, catalog=catalog, role=role, plan=plan, history=[], user_text=text,
-                                      canary="ZQ-smoke", feedback=fb, model=s.llm_model),
+            lambda fb, scope: generate_reply(llm, catalog=catalog, role=role, plan=plan, history=[], user_text=text,
+                                             canary="ZQ-smoke", feedback=fb, task_scope=scope or "respond",
+                                             model=s.llm_model),
             role=role, canary="ZQ-smoke", max_chars=MAX_CHARS[plan.length], verdict=scan_rules(text), seed="smoke")
         print("  回复：", gen.say)
         print("  屏幕卡片：", gen.note, "| 防护：", gen.guard.action, [i.detail for i in gen.guard.output_issues])

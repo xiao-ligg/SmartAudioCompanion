@@ -1,7 +1,7 @@
 """SQLite 持久化角色、情境、语音对话和记忆。
 
 结构化字段以 JSON 存储；记忆向量以 float32 BLOB 存储。对话相关的表都通过外键挂在 instances 上，
-删除实例时级联删除。库结构版本记在 PRAGMA user_version；升级前备份旧库，v3 对话在原库中继续使用。
+删除实例时级联删除。库结构版本记在 PRAGMA user_version；v3、v4 在原库中升级（v3 先备份），已有对话继续使用。
 """
 
 from __future__ import annotations
@@ -18,12 +18,12 @@ from typing import Any, Iterator, Optional
 
 import numpy as np
 
-from .schemas import (GuardReport, Instance, MemoryItem, MemoryTrace, Overrides, Perception, RenderInfo,
+from .schemas import (GuardReport, Instance, LLMBinding, MemoryItem, MemoryTrace, Overrides, Perception, RenderInfo,
                       RoleCard, Scenario, SpeechScript, StrategyPlan, Summary, TTSBinding, Turn, Variant, VoiceEvidence,
                       now_iso)
 
 log = logging.getLogger(__name__)
-SCHEMA_VERSION = 4
+SCHEMA_VERSION = 5
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS custom_roles (
@@ -35,7 +35,7 @@ CREATE TABLE IF NOT EXISTS custom_scenarios (
 CREATE TABLE IF NOT EXISTS instances (
     id TEXT PRIMARY KEY, card_id TEXT NOT NULL, card TEXT NOT NULL, label TEXT NOT NULL, tts TEXT NOT NULL,
     memory_mode TEXT NOT NULL, scenario_id TEXT, tags TEXT, canary TEXT,
-    created_at TEXT NOT NULL, last_active_at TEXT
+    created_at TEXT NOT NULL, last_active_at TEXT, llm TEXT
 );
 CREATE TABLE IF NOT EXISTS turns (
     id TEXT PRIMARY KEY, instance_id TEXT NOT NULL REFERENCES instances(id) ON DELETE CASCADE,
@@ -45,7 +45,8 @@ CREATE TABLE IF NOT EXISTS turns (
 CREATE TABLE IF NOT EXISTS variants (
     id TEXT PRIMARY KEY, turn_id TEXT NOT NULL REFERENCES turns(id) ON DELETE CASCADE,
     plan TEXT, reply_text TEXT NOT NULL, note TEXT, audio_path TEXT, speech_script TEXT,
-    render TEXT, overrides TEXT, latency TEXT, memory_trace TEXT, guard TEXT, created_at TEXT NOT NULL
+    render TEXT, overrides TEXT, latency TEXT, memory_trace TEXT, guard TEXT, created_at TEXT NOT NULL,
+    models TEXT
 );
 CREATE TABLE IF NOT EXISTS memories (
     id TEXT PRIMARY KEY, instance_id TEXT NOT NULL REFERENCES instances(id) ON DELETE CASCADE,
@@ -115,7 +116,7 @@ class Store:
             c.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
 
     def _migrate_if_old(self) -> None:
-        """升级 v3 数据；更早的不兼容结构保留原库备份。"""
+        """升级 v3、v4 数据；更早的不兼容结构保留原库备份。"""
         if not self.db_path.exists():
             return
         conn = sqlite3.connect(self.db_path)
@@ -128,16 +129,24 @@ class Store:
             # 保留旧库快照，在原库中升级，已有实例、对话与音频路径继续有效。
             with closing(sqlite3.connect(self.db_path, timeout=30)) as conn, conn:
                 conn.execute("BEGIN IMMEDIATE")
-                if conn.execute("PRAGMA user_version").fetchone()[0] != 3:
-                    return
-                backup = self.db_path.with_name(f"{self.db_path.name}.bak-v3-{time.time_ns()}")
-                with closing(sqlite3.connect(self.db_path)) as source, closing(sqlite3.connect(backup)) as dest:
-                    source.backup(dest)
-                for table in ("listen_ratings", "tts_samples", "tts_comparisons", "ratings"):
-                    conn.execute(f"DROP TABLE IF EXISTS {table}")
-                for table in ("instances", "variants"):
-                    conn.execute(f"ALTER TABLE {table} DROP COLUMN mode")
-                conn.execute("PRAGMA user_version = 4")
+                if conn.execute("PRAGMA user_version").fetchone()[0] == 3:  # 另一进程可能已经升级
+                    backup = self.db_path.with_name(f"{self.db_path.name}.bak-v3-{time.time_ns()}")
+                    with closing(sqlite3.connect(self.db_path)) as source, closing(sqlite3.connect(backup)) as dest:
+                        source.backup(dest)
+                    for table in ("listen_ratings", "tts_samples", "tts_comparisons", "ratings"):
+                        conn.execute(f"DROP TABLE IF EXISTS {table}")
+                    for table in ("instances", "variants"):
+                        conn.execute(f"ALTER TABLE {table} DROP COLUMN mode")
+                    conn.execute("PRAGMA user_version = 4")
+            version = 4
+        if version == 4:
+            # v5：实例的模型绑定（各环节千问 / Gemini）和每个版本实际使用的模型。只加可空列（幂等），无需备份。
+            with closing(sqlite3.connect(self.db_path, timeout=30)) as conn, conn:
+                conn.execute("BEGIN IMMEDIATE")
+                for table, column in (("instances", "llm"), ("variants", "models")):
+                    if column not in {r[1] for r in conn.execute(f"PRAGMA table_info({table})")}:
+                        conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} TEXT")
+                conn.execute("PRAGMA user_version = 5")
             return
         if has_tables and version < 3:
             backup = self.db_path.with_name(f"{self.db_path.name}.bak-v{version or 2}-{int(time.time())}")
@@ -195,10 +204,10 @@ class Store:
     # ------------------------------------------------------------ instances
     def create_instance(self, inst: Instance) -> Instance:
         with self._conn() as c:
-            c.execute("INSERT INTO instances VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+            c.execute("INSERT INTO instances VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
                       (inst.id, inst.card_id, inst.card.model_dump_json(), inst.label, inst.tts.model_dump_json(),
                        inst.memory_mode, inst.scenario_id, json.dumps(inst.tags, ensure_ascii=False),
-                       inst.canary, inst.created_at, inst.last_active_at))
+                       inst.canary, inst.created_at, inst.last_active_at, inst.llm.model_dump_json()))
         return inst
 
     def _instance_from_row(self, r: sqlite3.Row) -> Instance:
@@ -206,7 +215,7 @@ class Store:
                         label=r["label"], tts=TTSBinding.model_validate_json(r["tts"]),
                         memory_mode=r["memory_mode"], scenario_id=r["scenario_id"],
                         tags=json.loads(r["tags"] or "[]"), canary=r["canary"] or "", created_at=r["created_at"],
-                        last_active_at=r["last_active_at"])
+                        last_active_at=r["last_active_at"], llm=_load(LLMBinding, r["llm"]) or LLMBinding())
 
     def list_instances(self, *, tag: Optional[str] = None, scenario_id: Optional[str] = None,
                        limit: int = 500) -> list[dict]:
@@ -306,7 +315,7 @@ class Store:
                        overrides=_load(Overrides, r["overrides"]),
                        latency_ms=json.loads(r["latency"] or "{}"),
                        memory_trace=_load(MemoryTrace, r["memory_trace"]), guard=_load(GuardReport, r["guard"]),
-                       created_at=r["created_at"])
+                       created_at=r["created_at"], models=json.loads(r["models"] or "{}"))
 
     def _variants_for(self, c: sqlite3.Connection, turn_ids: list[str]) -> dict[str, list[Variant]]:
         if not turn_ids:
@@ -321,10 +330,10 @@ class Store:
 
     def add_variant(self, v: Variant) -> Variant:
         with self._conn() as c:
-            c.execute("INSERT INTO variants VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            c.execute("INSERT INTO variants VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                       (v.id, v.turn_id, _dump(v.plan), v.reply_text, v.note, v.audio_path,
                        _dump(v.speech_script), _dump(v.render), _dump(v.overrides), json.dumps(v.latency_ms),
-                       _dump(v.memory_trace), _dump(v.guard), v.created_at))
+                       _dump(v.memory_trace), _dump(v.guard), v.created_at, json.dumps(v.models)))
         return v
 
     def get_variant(self, variant_id: str) -> Variant:

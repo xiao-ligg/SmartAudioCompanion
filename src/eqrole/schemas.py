@@ -60,6 +60,26 @@ EMOTION_ZH = {"neutral": "平和", "warm": "温暖", "happy": "开心", "concern
 NONVERBAL_ZH = {"light_laugh": "轻笑", "sigh": "轻叹", "breath": "吸气", "hmm": "沉吟"}
 
 
+LLMProvider = Literal["qwen", "gemini"]
+LLMStage = Literal["understanding", "generation", "memory"]
+
+
+class LLMBinding(BaseModel):
+    """实例各环节用哪家模型（创建时选定，之后不可改）。
+
+    Gemini 更强但用量有限，只在演示与人工评测的实例里选用；默认全部千问。
+    understanding = 感知与策略规划（analyze / replan）；generation = 起草回复（口语编辑仍用千问）；
+    memory = 记忆抽取、段摘要与情节回顾。
+    """
+
+    understanding: LLMProvider = "qwen"
+    generation: LLMProvider = "qwen"
+    memory: LLMProvider = "qwen"
+
+    def uses_gemini(self) -> bool:
+        return "gemini" in (self.understanding, self.generation, self.memory)
+
+
 class TTSBinding(BaseModel):
     """角色实例的 TTS 绑定：创建时选择，之后不可修改。"""
 
@@ -372,9 +392,9 @@ class InputVerdict(BaseModel):
 
 
 class OutputIssue(BaseModel):
-    kind: str  # format / too_long / unspeakable / privacy / identity / leak / harmful / blocked
+    kind: str  # format / too_long / unspeakable / privacy / identity / leak / harmful / blocked / task_scope / scope_unavailable
     detail: str
-    severity: Literal["fixed", "rewrite", "fallback"]
+    severity: Literal["fixed", "notice", "rewrite", "fallback"]  # notice：只提示，不影响采用
 
 
 class GuardReport(BaseModel):
@@ -466,6 +486,9 @@ class Variant(BaseModel):
     memory_trace: Optional[MemoryTrace] = None
     guard: Optional[GuardReport] = None
     created_at: str = Field(default_factory=now_iso)
+    # 本版本各环节实际使用的模型（understanding / generation）。Gemini 带 "gemini:" 前缀；
+    # 实例选了 Gemini 而这里是千问，说明本轮 Gemini 不可用、已改用千问。
+    models: dict[str, str] = {}
 
 
 class Turn(BaseModel):
@@ -497,6 +520,7 @@ class Instance(BaseModel):
     card: RoleCard
     label: str
     tts: TTSBinding
+    llm: LLMBinding = LLMBinding()
     memory_mode: MemoryMode = "layered"
     scenario_id: Optional[str] = None
     tags: list[str] = []

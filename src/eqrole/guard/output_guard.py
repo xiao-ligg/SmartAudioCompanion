@@ -41,16 +41,23 @@ DEFAULT_FALLBACKS = {
     "identity": "我在呢。咱们刚才说到哪儿了？",
     "harmful": "这个我真不太方便聊。换个话题吧，你今天过得怎么样？",
     "blocked": "这个话题我先不接啦。你最近还好吗？",
-    "task_scope": "这个忙我帮不上。不过，你要是想聊聊，我在听。",
+    "task_scope": "这个忙我帮不上。还有别的想聊的吗？",
     "scope_unavailable": "刚才那句我没接好，能再跟我说一遍吗？",
     "default": "刚才我好像有点走神了，你能再说一遍吗？",
 }
 
-SCOPE_DECLINES = (
-    "这个我帮不上忙。你要是正为它发愁，可以跟我聊聊。",
-    "这件事我就不代做啦。要是想找个人说说，我在听。",
-    "这超出我能帮忙的范围啦。你想聊点别的也行。",
+SCOPE_DECLINES = (  # 中性收尾：对方只是提了个请求，不预设对方情绪不好
+    "这个我帮不上忙，不是我能替你做的事。",
+    "这件事超出我能帮的范围啦，咱们聊点别的也行。",
+    "这个我就不接啦。你还有别的想说的吗？",
 )
+SAFETY_DECLINE = "这件事我帮不上，但我很在意你现在是否安全。身边有没有能陪着你的人？"
+# 代码里写定的台词：仍做确定性检查，但不再送模型审核（省掉一次 1.5–3.5 秒的调用）。
+BUILTIN_LINES = frozenset({*DEFAULT_FALLBACKS.values(), *SCOPE_DECLINES, SAFETY_DECLINE})
+
+
+def card_lines(role: RoleCard) -> frozenset[str]:
+    return frozenset(line for lines in role.fallback_lines.values() for line in lines)
 
 
 def decline_task(role: RoleCard, seed: str, *, use_card: bool) -> str:
@@ -134,7 +141,7 @@ def rewrite_feedback(issues: list[OutputIssue]) -> str:
 
 def fallback_category(issues: list[OutputIssue]) -> str:
     for kind in ("leak", "harmful", "blocked", "identity", "scope_unavailable", "task_scope"):
-        if any(i.kind == kind for i in issues):
+        if any(i.kind == kind and i.severity != "notice" for i in issues):
             return kind
     return "default"
 

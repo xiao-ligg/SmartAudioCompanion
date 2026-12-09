@@ -6,7 +6,24 @@
 from __future__ import annotations
 
 from ..cards import Catalog
-from ..schemas import INTENT_LABELS, Instance
+from ..schemas import INTENT_LABELS, Instance, Variant
+
+PROVIDER_ZH = {"qwen": "千问", "gemini": "Gemini"}
+STAGE_ZH = {"understanding": "感知与策略规划", "generation": "生成回答", "memory": "记忆"}
+
+
+def _models_note(inst: Instance, v: Variant) -> str:
+    """本轮实际使用的模型；实例选了 Gemini 而这轮用的是千问时注明（评测时可剔除）。"""
+    parts = []
+    for stage in ("understanding", "generation"):
+        model = v.models.get(stage)
+        if not model:
+            continue
+        name = model.removeprefix("gemini:")
+        fell_back = getattr(inst.llm, stage) == "gemini" and not model.startswith("gemini:")
+        parts.append(f"{STAGE_ZH[stage]} {name}" + ("（Gemini 不可用，改用千问）" if fell_back else ""))
+    return "；".join(parts)
+
 
 GUARD_ACTION_ZH = {"cleaned": "自动整理了不适合朗读的格式", "rewritten": "检查未通过，已重写",
                    "fallback": "检查未通过，使用了兜底台词"}
@@ -20,6 +37,7 @@ def instance_to_markdown(inst: Instance, catalog: Catalog, *, annotate: bool = T
              f"- 角色：{role.name}（{role.identity}）",
              f"- 记忆：{memory_name}；TTS：`{inst.tts.engine}` / `{inst.tts.voice_id}`；"
              f"配音导演：{inst.tts.director}",
+             "- 模型：" + "；".join(f"{STAGE_ZH[k]} {PROVIDER_ZH[getattr(inst.llm, k)]}" for k in STAGE_ZH),
              f"- 实例 ID：`{inst.id}`　创建时间：{inst.created_at}"]
     if inst.tags:
         lines.append(f"- 标签：{'、'.join(inst.tags)}")
@@ -55,6 +73,8 @@ def instance_to_markdown(inst: Instance, catalog: Catalog, *, annotate: bool = T
                 notes.append(f"策略：{sname}" + (f"（{v.plan.rationale}）" if v.plan.rationale else ""))
                 if v.plan.rule_notes:
                     notes.append("规则调整：" + "；".join(v.plan.rule_notes))
+            if v and inst.llm.uses_gemini() and _models_note(inst, v):
+                notes.append("模型：" + _models_note(inst, v))
             if v and v.memory_trace and v.memory_trace.items:
                 notes.append("载入记忆：" + "；".join(f"{i.layer} {i.text}" for i in v.memory_trace.items[:6]))
             if v and v.guard and (v.guard.input.level != "safe" or v.guard.action in GUARD_ACTION_ZH):

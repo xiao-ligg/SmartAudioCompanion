@@ -28,10 +28,10 @@
 文本 ──► ① 输入防护：去掉伪造角色标记 + 规则判定（+ 可选 Qwen3Guard / 千问分类，与 ② ③ 并行）
      ──► ② 分层记忆装配：L1 常驻画像 + L2 检索条目（临近事件强制载入）+ L3 摘要 + L4 最近原文 → memory_trace
           ┌─────────── 策略规划 ─────────────────────────────────────┐
-          │ ③ analyze.md（千问，JSON）→ Perception + StrategyPlan        │
+          │ ③ analyze.md（千问或 Gemini，JSON）→ Perception + StrategyPlan │
           │ ④ 规则层 apply_rules：安全优先 / 低置信度先追问 / 不连续追问 /   │
           │    不同意见先承认动机 / 声音参数收敛 + 风格指令过滤 / 角色边界     │
-          │ ⑤ generate.md（千问，JSON）→ {say, note}                       │
+          │ ⑤ generate.md（千问或 Gemini，JSON）→ {say, note}              │
           └────────────────────────────────────────────────────────────┘
      ──► ⑥ 输出防护：可朗读化 → 检查（出戏 / 泄露 / 隐私 / 太长 / 公式）→ 重写一次 → 兜底台词
      ──► 保存 Turn / Variant（含 guard、memory_trace）──► 返回前端（say 显示在气泡里，note 显示成屏幕卡片）
@@ -59,7 +59,7 @@
 | 层 | 来源 | 表达方式 |
 |---|---|---|
 | 声音证据 `VoiceEvidence` | emotion2vec 概率分布、ASR 情绪标签、韵律特征 | 只写观察到的现象，例如“emotion2vec：难过 55%，中性 30%”“语速约 2.6 字/秒（偏慢）”；不写“对方很难过” |
-| 用户意图 `IntentHypothesis[]` | LLM，依据文字和声音证据 | 1 到 3 个候选，各带置信度和依据；用户可以更正 |
+| 用户意图 `IntentHypothesis[]` | LLM，依据文字和声音证据 | 1 到 2 个候选，各带置信度和一条依据；用户可以更正 |
 | 不确定判断 `uncertainties[]` | 声学层（来源不一致、概率接近、语音太短）、文字与声音矛盾（规则检测）、LLM 自己列出的未知点 | 显式列出；“需要澄清 + 低置信度”会触发追问策略 |
 
 粗粒度情绪映射（统一 emotion2vec 9 类与 ASR 7 类）：happy→偏积极，neutral→偏平静，sad→偏低落，fearful→偏紧张，angry/disgusted→偏烦躁或不满，surprised→偏惊讶。
@@ -115,7 +115,7 @@ Instance(card_id, card 快照, label, tts=TTSBinding(engine, voice_id, base_styl
 
 | 接口 | 当前实现 | 切换方式 |
 |---|---|---|
-| `LLMClient` | `QwenClient`（OpenAI 兼容） | `LLM_MODEL` / `ANALYZE_MODEL` |
+| `LLMClient` | `ModelRouter` → `QwenClient` / `GeminiClient`（都走 OpenAI 兼容接口；模型名带 `gemini:` 前缀的交给 Gemini） | `LLM_MODEL` / `ANALYZE_MODEL` / `MEMORY_MODEL`；实例的 `llm` 绑定决定感知与策略规划、生成回答、记忆是否用 `GEMINI_MODEL` |
 | `ASRProvider` | `QwenASR` | `ASR_MODEL` |
 | 配音导演 | `VoiceDirector`（llm / rules / plain） | 实例创建时选择；`DIRECTOR_MODEL` |
 | TTS 引擎适配器 | Qwen3-TTS（custom / clone）、IndexTTS-2.5、VoxCPM2、Fish S2（s2.cpp / audio.cpp）、千问云端 | `data/tts_engines.yaml`（`TTS_ENGINES_FILE`）；实例创建时选择 |

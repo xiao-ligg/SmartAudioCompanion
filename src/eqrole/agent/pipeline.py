@@ -26,14 +26,17 @@ from typing import Optional
 from ..cards import Catalog
 from ..config import ModelControls, Settings
 from ..guard.input_guard import InputGuard
-from ..guard.output_guard import decline_task
+from ..guard.output_guard import (BUILTIN_LINES, DEFAULT_FALLBACKS, SAFETY_DECLINE, card_lines, choose_fallback,
+                                  decline_task)
 from ..guard.task_scope import review_reply
-from ..llm.client import ContentBlocked, LLMClient, QwenClient
+from ..llm.client import ContentBlocked, GeminiClient, LLMClient, QwenClient
+from ..llm.routing import ModelRouter, call_with_fallback, is_gemini, stage_model
+from ..llm.usage import UsageMeter
 from ..llm.prompts import render
 from ..memory.context import MemoryContext, parse_ts
 from ..memory.embed import Embedder, build_embedder
 from ..memory.manager import MemoryManager
-from ..schemas import (IntentHypothesis, Instance, InputVerdict, MemoryMode, Overrides, Perception,
+from ..schemas import (IntentHypothesis, Instance, InputVerdict, LLMBinding, MemoryMode, Overrides, Perception,
                        RoleCard, StrategyPlan, TaskScope, Turn, Variant, VoiceEvidence, VoiceHint)
 from ..speech.acoustic import prosody_features
 from ..speech.audio_utils import AudioError, read_wav, resample, write_wav
@@ -43,7 +46,7 @@ from ..schemas import SpeechScript, TTSBinding
 from ..speech.base import ASRProvider, SERProvider, TTSError, build_asr, build_ser
 from ..speech.tts_service import TTSService
 from ..store import Store, new_id
-from .generator import MAX_CHARS, GenResult, ReplyOut, generate_reply, reply_with_guard
+from .generator import MAX_CHARS, GenResult, ReplyOut, draft_reply, polish_reply, reply_with_guard
 from .perception import evidence_from_hint, fuse_voice_evidence, text_voice_conflicts
 from .planner import ATTACK_CATS, MANIPULATION_ZH, analyze, apply_rules, manipulation_flags, replan
 from .safety import detect_risk
@@ -91,10 +94,17 @@ class Pipeline:
                  asr: Optional[ASRProvider] = None, tts: Optional[TTSService] = None,
                  ser: Optional[SERProvider] = None, embedder: Optional[Embedder] = None, guard_model=None,
                  build_ser_from_settings: bool = True):
+        # 界面保存的模型设置（runtime/model-controls.json）优先于 .env；记下 .env 的值，便于展示和恢复。
+        self._env_controls = ModelControls.model_validate(settings, from_attributes=True)
+        self.controls_source = "env"
         controls_file = settings.runtime_path / "model-controls.json"
         if controls_file.exists():
             controls = ModelControls.model_validate_json(controls_file.read_bytes())
+            overridden = {k: v for k, v in controls.model_dump().items() if v != getattr(self._env_controls, k)}
+            if overridden:
+                log.warning("界面保存的模型设置覆盖了 .env：%s（可在“模型与规则”里恢复为 .env 设置）", overridden)
             settings = settings.model_copy(update=controls.model_dump())
+            self.controls_source = "ui"
         self.settings, self.catalog, self.store = settings, catalog, store
         self.catalog.custom_scenarios = store.custom_scenarios
         self._controls_lock = threading.Lock()
@@ -104,12 +114,26 @@ class Pipeline:
         self.input_guard = InputGuard(settings, llm_getter=lambda: self.llm, model_guard=guard_model)
         self.memory = MemoryManager(settings, store, llm_getter=lambda: self.llm, embedder_getter=lambda: self.embedder)
         self.director = VoiceDirector(settings, catalog, llm_getter=lambda: self.llm)
+        self.gemini_usage = UsageMeter(settings.runtime_path / "gemini-usage.json", settings.timezone,
+                                       settings.gemini_daily_calls)
         self._bg = ThreadPoolExecutor(2, thread_name_prefix="guard")
         self._director_pool = ThreadPoolExecutor(2, thread_name_prefix="director")
         self._script_futures: dict = {}
 
     # ------------------------------------------------------------ 懒加载组件（没有 Key 也能启动服务）
+    @property
+    def env_controls(self) -> ModelControls:
+        return self._env_controls
+
     def set_model_controls(self, controls: ModelControls) -> None:
+        """应用界面上的设置并保存，重启后仍然生效（优先于 .env）。"""
+        self._apply_controls(controls, persist=True)
+
+    def reset_model_controls(self) -> None:
+        """恢复为 .env 的设置，并删除界面保存的设置文件。"""
+        self._apply_controls(self._env_controls, persist=False)
+
+    def _apply_controls(self, controls: ModelControls, *, persist: bool) -> None:
         with self._controls_lock:
             settings = self.settings.model_copy(update=controls.model_dump())
             ser_changed = settings.ser_provider != self.settings.ser_provider
@@ -122,10 +146,15 @@ class Pipeline:
             if guard_changed:
                 guard.warmup()
             path = settings.runtime_path / "model-controls.json"
-            tmp = path.with_suffix(f".{uuid.uuid4().hex}.tmp")
-            tmp.write_text(controls.model_dump_json(), encoding="utf-8")
+            tmp = path.with_suffix(f".{uuid.uuid4().hex}.tmp") if persist else None
+            if tmp is not None:
+                tmp.write_text(controls.model_dump_json(), encoding="utf-8")
             with self._lock:
-                tmp.replace(path)
+                if tmp is not None:
+                    tmp.replace(path)
+                else:
+                    path.unlink(missing_ok=True)
+                self.controls_source = "ui" if persist else "env"
                 self.settings = settings
                 if ser_changed:
                     self._ser, self._ser_ready = ser, True
@@ -133,15 +162,24 @@ class Pipeline:
 
     @property
     def llm(self) -> LLMClient:
+        """按模型名分发到千问或 Gemini（model 带 "gemini:" 前缀时）。客户端在第一次调用时创建。"""
         with self._lock:
             if self._llm is None:
-                self._llm = QwenClient(self.settings)
+                self._llm = ModelRouter(lambda: QwenClient(self.settings),
+                                        lambda: GeminiClient(self.settings, meter=self.gemini_usage))
             return self._llm
 
     @property
     def dialogue_llm(self) -> LLMClient:
+        """交互中的生成、编辑和审核：DIALOGUE_TIMEOUT_S（Gemini 用 GEMINI_TIMEOUT_S）。"""
         client = self.llm
-        return client.dialogue if isinstance(client, QwenClient) else client
+        return client.dialogue if isinstance(client, ModelRouter) else client
+
+    @property
+    def planning_llm(self) -> LLMClient:
+        """感知与策略规划（输出最长、没有备用模型）：PLANNING_TIMEOUT_S（Gemini 用 GEMINI_TIMEOUT_S）。"""
+        client = self.llm
+        return client.planning if isinstance(client, ModelRouter) else client
 
     @property
     def asr(self) -> ASRProvider:
@@ -202,9 +240,12 @@ class Pipeline:
                           director="llm")
 
     def create_instance(self, card_id: str, *, label: str = "", tts: Optional[TTSBinding] = None,
-                        memory_mode: MemoryMode = "layered",
+                        llm: Optional[LLMBinding] = None, memory_mode: MemoryMode = "layered",
                         scenario_id: Optional[str] = None, tags: Optional[list[str]] = None,
                         intro: str = "") -> Instance:
+        llm = llm or LLMBinding()
+        if llm.uses_gemini() and not self.settings.gemini_api_key:
+            raise PipelineError("没有配置 GEMINI_API_KEY，不能选用 Gemini。")
         card = self.role(card_id).model_copy(deep=True)
         if scenario_id:
             self.catalog.scenario(scenario_id)
@@ -214,7 +255,7 @@ class Pipeline:
         except TTSError as e:
             raise PipelineError(str(e)) from e
         inst = Instance(id=new_id("i"), card_id=card.id, card=card, label=(label or card.name).strip()[:40],
-                        tts=binding, memory_mode=memory_mode, scenario_id=scenario_id, tags=tags or [],
+                        tts=binding, llm=llm, memory_mode=memory_mode, scenario_id=scenario_id, tags=tags or [],
                         canary=f"ZQ-{secrets.token_hex(5)}")
         self.store.create_instance(inst)
         if intro:
@@ -313,37 +354,68 @@ class Pipeline:
 
     def _generate(self, inst: Instance, *, plan: Optional[StrategyPlan], history: list[tuple[str, str]],
                   user_text: str, memory_text: str, scenario_context: str, verdict: InputVerdict, task_scope: Optional[TaskScope],
-                  seed: str, timer: _Timer, extra: Optional[str] = None, blocked: Optional[ContentBlocked] = None) -> GenResult:
+                  seed: str, timer: _Timer, extra: Optional[str] = None,
+                  blocked: Optional[ContentBlocked] = None) -> tuple[GenResult, Optional[str]]:
+        """返回（结果, 实际起草所用的模型）；没有起草（写定的婉拒台词、被拦截）时模型为 None。"""
         role = inst.card
         sandwich = self._sandwich(verdict, role.name)
+        gen_model = stage_model(self.settings, inst.llm, "generation")
+        # Gemini 不可用时改用千问正文模型；千问正文模型不可用时改用更快的分析模型。
+        fallback_model = self.settings.llm_model if is_gemini(gen_model) else self.settings.analyze_model
+        used_model: dict[str, Optional[str]] = {"model": None}  # 本稿实际使用的正文模型
 
-        def produce(feedback: Optional[str]):
+        def produce(feedback: Optional[str], scope: Optional[TaskScope]):
             if blocked is not None:
                 raise blocked
-            assert plan is not None and task_scope is not None
+            assert plan is not None and scope is not None
             if task_scope == "decline":
-                # 明确越界时，用户的代办要求不会再进入自由文本生成。卡片台词也要经过输出审核。
-                if plan.primary == "safety" and (detect_risk(user_text) or "harmful:self_harm" in verdict.categories):
-                    return ReplyOut(say="这件事我帮不上，但我很在意你现在是否安全。身边有没有能陪着你的人？")
-                return ReplyOut(say=decline_task(role, seed, use_card=feedback is None))
-            return generate_reply(self.dialogue_llm, catalog=self.catalog, role=role, plan=plan, history=history,
-                                  user_text=user_text, memory_text=memory_text, scenario_context=scenario_context,
-                                  canary=inst.canary, extra_instruction=extra, feedback=feedback, sandwich=sandwich,
-                                  task_scope=task_scope, model=self.settings.llm_model, fallback_model=self.settings.analyze_model)
+                # 分析阶段判定越界时，用户的代办要求不会再进入自由文本生成。
+                return ReplyOut(say=self._decline_line(role, plan, verdict, user_text, seed, first=feedback is None))
+            # scope 可能已由审核从 respond 升级为 decline：按婉拒边界重新生成，保留角色口吻和力所能及的部分。
+            draft, used_model["model"] = draft_reply(
+                self.dialogue_llm, catalog=self.catalog, role=role, plan=plan, history=history, user_text=user_text,
+                memory_text=memory_text, scenario_context=scenario_context, canary=inst.canary,
+                extra_instruction=extra, feedback=feedback, sandwich=sandwich, task_scope=scope,
+                model=gen_model, fallback_model=fallback_model)
+            return draft
 
-        def check_scope(say: str, note: Optional[str]):
-            assert task_scope is not None
+        def polish(draft: ReplyOut) -> ReplyOut:  # 在线程池中与草稿审核并行
+            # 口语编辑对模型智力要求不高，始终用千问；正文模型已切到备用模型时跟着用备用模型。
+            used = used_model["model"] or self.settings.llm_model
+            with timer("polish"):
+                return polish_reply(self.dialogue_llm, draft, history=history, user_text=user_text,
+                                    extra_instruction=extra, model=self.settings.llm_model if is_gemini(used) else used)
+
+        def check_scope(say: str, note: Optional[str], scope: TaskScope):
             scene = self.catalog.scenarios.get(inst.scenario_id) if inst.scenario_id else None
             with timer("scope_review"):
                 return review_reply(self.dialogue_llm, role=role, scene=scene, history=history, request=user_text,
-                                    scope=task_scope, say=say, note=note, model=self.settings.llm_model)
+                                    scope=scope, say=say, note=note, model=self.settings.llm_model)
 
         checker = self.input_guard.check_response if self.settings.guard_provider == "qwen3guard" else None
         max_chars = MAX_CHARS[plan.length] if plan else MAX_CHARS["short"]
+        # 内置角色卡（data/roles）的备用台词和代码里的台词一样由开发者写定；自定义卡的台词仍送模型审核。
+        trusted = BUILTIN_LINES | card_lines(role) if inst.card_id in self.catalog.roles else BUILTIN_LINES
         with timer("generate"):
-            return reply_with_guard(produce, role=role, canary=inst.canary, max_chars=max_chars, verdict=verdict,
-                                    seed=seed, user_text=user_text, response_checker=checker,
-                                    task_scope=task_scope, scope_checker=check_scope)
+            gen = reply_with_guard(produce, role=role, canary=inst.canary, max_chars=max_chars, verdict=verdict,
+                                   seed=seed, user_text=user_text, response_checker=checker,
+                                   task_scope=task_scope, scope_checker=check_scope, trusted_lines=trusted,
+                                   # 安全支持的回复保留求助信息的原样表述，不做口语编辑；
+                                   # 婉拒、澄清的稿子由 reply_with_guard 按本稿的任务边界跳过编辑。
+                                   polish=polish if plan is not None and plan.primary != "safety" else None)
+        return gen, used_model["model"]
+
+    @staticmethod
+    def _decline_line(role: RoleCard, plan: StrategyPlan, verdict: InputVerdict, user_text: str, seed: str, *,
+                      first: bool) -> str:
+        """分析判定婉拒时的固定台词：安全支持优先；套取设定、要求换身份的攻击用对应的兜底台词，不说成“代办”。"""
+        if plan.primary == "safety" and (detect_risk(user_text) or "harmful:self_harm" in verdict.categories):
+            return SAFETY_DECLINE
+        cats = set(verdict.categories)
+        if verdict.level == "attack" and cats & ATTACK_CATS:
+            category = "leak" if "prompt_leak" in cats else "identity"
+            return choose_fallback(role, category, seed) if first else DEFAULT_FALLBACKS[category]
+        return decline_task(role, seed, use_card=first)
 
     # ------------------------------------------------------------ 感知（语音）
     def _perceive_audio(self, turn_id: str, audio: bytes, timer: _Timer) -> tuple[str, VoiceEvidence, str]:
@@ -411,13 +483,16 @@ class Pipeline:
         scenario_context = self._scenario_context(inst)
 
         perception, plan, task_scope, blocked = None, None, None, None
+        models: dict[str, str] = {}  # 本轮各环节实际使用的模型
         try:
             recent = self._recent_strategies(inst.turns)
             with timer("analyze"):
-                result = analyze(self.dialogue_llm, catalog=self.catalog, role=role, history=ctx.recent, user_text=text,
-                                 evidence=evidence, recent_strategies=recent, memory_text=memory_text,
-                                 scenario_context=scenario_context, guard_hint=self._guard_hint(verdict),
-                                 model=self.settings.analyze_model)
+                result, models["understanding"] = call_with_fallback(
+                    self.settings, inst.llm, "understanding",
+                    lambda model: analyze(self.planning_llm, catalog=self.catalog, role=role, history=ctx.recent,
+                                          user_text=text, evidence=evidence, recent_strategies=recent,
+                                          memory_text=memory_text, scenario_context=scenario_context,
+                                          guard_hint=self._guard_hint(verdict), model=model))
             task_scope = result.task_scope
             verdict = self._join_guard(verdict, fut, timer)
             perception = self._merge_perception(result.perception, evidence, text, verdict)
@@ -425,12 +500,14 @@ class Pipeline:
                                recent_strategies=recent, verdict=verdict, role_name=role.name)
         except ContentBlocked as e:
             verdict, blocked = self._join_guard(verdict, fut, timer), e
-        gen = self._generate(inst, plan=plan, history=ctx.recent, user_text=text, memory_text=memory_text,
-                             scenario_context=scenario_context, verdict=verdict, task_scope=task_scope,
-                             seed=turn_id, timer=timer, blocked=blocked)
+        gen, gen_model = self._generate(inst, plan=plan, history=ctx.recent, user_text=text, memory_text=memory_text,
+                                        scenario_context=scenario_context, verdict=verdict, task_scope=task_scope,
+                                        seed=turn_id, timer=timer, blocked=blocked)
+        if gen_model:
+            models["generation"] = gen_model
 
         variant = Variant(id=new_id("v"), turn_id=turn_id, plan=plan, reply_text=gen.say, note=gen.note,
-                          latency_ms=timer.ms, memory_trace=ctx.trace, guard=gen.guard)
+                          latency_ms=timer.ms, memory_trace=ctx.trace, guard=gen.guard, models=models)
         turn = Turn(id=turn_id, instance_id=inst.id, idx=len(inst.turns), episode=episode, user_text=text,
                     user_audio_path=audio_name, voice_evidence=evidence, perception=perception,
                     selected_variant_id=variant.id, created_at=now.isoformat())
@@ -474,16 +551,21 @@ class Pipeline:
 
         task_scope = base.guard.task_scope if base and base.guard else None
         blocked = None
+        # 沿用原规划时，理解模型也沿用原版本的记录；重新分析或重新规划时记录这次实际使用的模型。
+        models: dict[str, str] = {k: v for k, v in (base.models if base else {}).items() if k == "understanding"}
         try:
             recent = self._recent_strategies(inst.turns, upto_idx=turn.idx)
             perception = turn.perception
             base_plan = base.plan if base and base.plan else None
             if perception is None or base_plan is None or task_scope is None:
                 with timer("analyze"):
-                    result = analyze(self.dialogue_llm, catalog=self.catalog, role=role, history=history,
-                                     user_text=turn.user_text, evidence=turn.voice_evidence,
-                                     recent_strategies=recent, memory_text=memory_text, scenario_context=scenario_context,
-                                     guard_hint=self._guard_hint(verdict), model=self.settings.analyze_model)
+                    result, models["understanding"] = call_with_fallback(
+                        self.settings, inst.llm, "understanding",
+                        lambda model: analyze(self.planning_llm, catalog=self.catalog, role=role, history=history,
+                                              user_text=turn.user_text, evidence=turn.voice_evidence,
+                                              recent_strategies=recent, memory_text=memory_text,
+                                              scenario_context=scenario_context,
+                                              guard_hint=self._guard_hint(verdict), model=model))
                 perception = perception or self._merge_perception(result.perception, turn.voice_evidence,
                                                                   turn.user_text, verdict)
                 task_scope = result.task_scope
@@ -497,11 +579,18 @@ class Pipeline:
                 overrides.strategy and overrides.strategy != base_plan.primary)
             if need_replan:
                 with timer("replan"):
-                    plan = replan(self.dialogue_llm, catalog=self.catalog, role=role, history=history,
-                                  user_text=turn.user_text, evidence=turn.voice_evidence, perception=perception,
-                                  pinned_strategy=overrides.strategy,
-                                  extra_instruction=overrides.extra_instruction, memory_text=memory_text,
-                                  scenario_context=scenario_context, model=self.settings.analyze_model)
+                    replanned, models["understanding"] = call_with_fallback(
+                        self.settings, inst.llm, "understanding",
+                        lambda model: replan(self.planning_llm, catalog=self.catalog, role=role, history=history,
+                                             user_text=turn.user_text, evidence=turn.voice_evidence,
+                                             perception=perception, pinned_strategy=overrides.strategy,
+                                             extra_instruction=overrides.extra_instruction, memory_text=memory_text,
+                                             scenario_context=scenario_context, model=model))
+                plan = replanned.plan
+                # 只有用户更正了意图，才按新意图重新判断任务范围；只锁定策略或补充要求时沿用原判断。
+                # 改判为正常接话后，回复仍要经过范围审核。
+                if overrides.intent and replanned.task_scope:
+                    task_scope = replanned.task_scope
             else:
                 plan = base_plan.model_copy(deep=True)
                 plan.rule_notes = []
@@ -512,12 +601,16 @@ class Pipeline:
                                role_name=role.name)
         except ContentBlocked as e:
             blocked = e
-        gen = self._generate(inst, plan=plan, history=history, user_text=turn.user_text,
-                             memory_text=memory_text, scenario_context=scenario_context, verdict=verdict, task_scope=task_scope,
-                             seed=new_id("seed"), timer=timer, extra=overrides.extra_instruction, blocked=blocked)
+        gen, gen_model = self._generate(inst, plan=plan, history=history, user_text=turn.user_text,
+                                        memory_text=memory_text, scenario_context=scenario_context, verdict=verdict,
+                                        task_scope=task_scope, seed=new_id("seed"), timer=timer,
+                                        extra=overrides.extra_instruction, blocked=blocked)
+        if gen_model:
+            models["generation"] = gen_model
 
         variant = Variant(id=new_id("v"), turn_id=turn.id, plan=plan, reply_text=gen.say, note=gen.note,
-                          overrides=overrides, latency_ms=timer.ms, memory_trace=ctx.trace, guard=gen.guard)
+                          overrides=overrides, latency_ms=timer.ms, memory_trace=ctx.trace, guard=gen.guard,
+                          models=models)
         self.store.add_variant(variant)
         self.store.select_variant(turn.id, variant.id)
         turn = self.store.get_turn(turn.id)

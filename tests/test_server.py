@@ -90,6 +90,17 @@ def test_model_controls_roundtrip(pipeline):
     assert client.put("/api/model-controls", json={**payload, "guard_provider": "bad"}).status_code == 422
 
 
+def test_model_controls_source_and_reset(pipeline):
+    client = TestClient(create_app(pipeline))
+    path = pipeline.settings.runtime_path / "model-controls.json"
+    env = client.get("/api/health").json()["model_controls"]
+    assert env["source"] == "env" and env["env"]["input_rules"] is True and not path.exists()
+    h = client.put("/api/model-controls", json={**env["env"], "input_rules": False}).json()
+    assert h["model_controls"]["source"] == "ui" and h["input_rules"] is False and path.exists()
+    h = client.delete("/api/model-controls").json()
+    assert h["model_controls"]["source"] == "env" and h["input_rules"] is True and not path.exists()
+
+
 def test_scenario_creation_and_ai_pair(pipeline, fakes):
     client = TestClient(create_app(pipeline))
     scene = {"title": "开播前", "category": "comfort", "turns": [{"user": "我有点紧张。"}]}
@@ -239,3 +250,17 @@ def test_errors(pipeline):
     r = client.post(f"/api/instances/{inst['id']}/turns", data={"text": "  "})
     assert r.status_code == 400 and "没有识别到" in r.json()["detail"]
     assert client.patch("/api/memories/m_nope", json={"pinned": True}).status_code == 404
+
+
+def test_gemini_binding_over_api(pipeline):
+    client = TestClient(create_app(pipeline))
+    assert client.get("/api/health").json()["gemini"] == {"configured": False, "model": pipeline.settings.gemini_model,
+                                                         "proxy": False, "usage": None}
+    body = {"card_id": "study_buddy", "llm": {"understanding": "gemini"}}
+    r = client.post("/api/instances", json=body)
+    assert r.status_code == 400 and "GEMINI_API_KEY" in r.json()["detail"]
+    pipeline.settings.gemini_api_key = "g-test"
+    inst = client.post("/api/instances", json=body).json()
+    assert inst["llm"] == {"understanding": "gemini", "generation": "qwen", "memory": "qwen"}
+    assert client.get("/api/instances").json()[0]["llm"]["understanding"] == "gemini"
+    assert client.get("/api/health").json()["gemini"]["usage"]["calls"] == 0

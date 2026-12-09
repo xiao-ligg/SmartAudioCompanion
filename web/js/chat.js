@@ -4,7 +4,8 @@ import { api } from "./api.js";
 import {
   AGREEMENT_ZH, EMOTION_ZH, GUARD_ACTION_ZH, GUARD_LEVEL_ZH, LAYER_ZH, MEMORY_MODE_ZH, TRACE_REASON_ZH,
   DIRECTOR_ZH, ENGINE_STATUS_ZH, NONVERBAL_ZH, SPEECH_EMOTION_ZH, capsText, engineLabel,
-  esc, fmtGap, fmtLatency, fmtTime, guardCat, overridesText, pct, selectedVariant, strategyChip, toast,
+  esc, fmtGap, fmtLatency, fmtTime, guardCat, llmText, modelRows, overridesText, pct, selectedVariant,
+  strategyChip, toast, usesGemini,
 } from "./common.js";
 import { MemoryPanel } from "./memory.js";
 import { VoiceInput } from "./recorder.js";
@@ -61,7 +62,16 @@ function renderStatus() {
     badge(h.llm_configured, `ASR：${h.models.asr}`, "ASR 不可用"),
     `<span class="badge ${st === "running" ? "ok" : st === "unavailable" ? "warn" : ""}">TTS：${esc(engineLabel(state.engines, eng))}（${esc(ENGINE_STATUS_ZH[st] || st)}）</span>`,
     `<span class="badge">${h.ser_provider === "none" ? "情绪识别：仅 ASR 标签" : "情绪识别：" + esc(h.models.ser)}</span>`,
+    usesGemini(state.instance.llm) ? geminiBadge(h.gemini) : "",
   ].join("");
+}
+
+function geminiBadge(g) {
+  if (!g?.configured) return `<span class="badge warn">本实例选了 Gemini，但未配置 GEMINI_API_KEY</span>`;
+  const u = g.usage || { calls: 0 };
+  const limit = u.daily_limit ? ` / 上限 ${u.daily_limit}` : "";
+  const full = u.daily_limit && u.calls >= u.daily_limit;
+  return `<span class="badge ${full ? "warn" : "ok"}">Gemini：${esc(g.model)} · 今日 ${u.calls} 次${limit}</span>`;
 }
 
 let detailsRequest;
@@ -98,6 +108,7 @@ function renderInstanceInfo() {
     <div class="identity">${esc(c.name)} · ${esc(c.identity)}</div>
     <div class="ic-tags">
       <span class="chip ${i.memory_mode === "layered" ? "comfort" : ""}">${esc(MEMORY_MODE_ZH[i.memory_mode])}</span></div>
+    <div class="small">模型：${esc(llmText(i.llm))}</div>
     <div class="small">TTS：${esc(engineLabel(state.engines, i.tts.engine))}</div>
     <div class="small">音色：${esc(i.tts.voice_id)} · 配音导演：${esc(DIRECTOR_ZH[i.tts.director] || i.tts.director)}</div>
     <div class="small muted">基础风格：${esc(i.tts.base_style || "—")} · 语速 ${i.tts.base_speed} · 音量 ${i.tts.volume_db}dB</div>
@@ -339,9 +350,11 @@ function guardSection(v) {
   if (inp.stripped?.length) h.push(`<div class="small muted">已去掉伪造的角色标记：${esc(inp.stripped.join(" "))}</div>`);
   const scope = { respond: "正常接话", clarify: "问清需求", decline: "婉拒代办" }[g.task_scope];
   if (scope) h.push(`<div class="small">角色任务判断：${scope}</div>`);
+  if (g.task_scope === "decline") h.push(`<div class="small muted">判断有误时，可在上方更正意图后重新回应。</div>`);
   if (issues.length) {
-    h.push(`<ul class="small">${issues.map((i) => `<li class="${i.severity === "fixed" ? "muted" : ""}">${esc(i.detail)}
-      <span class="kv">${i.severity === "fixed" ? "已自动修正" : i.severity === "rewrite" ? "需重写" : "需兜底"}</span></li>`).join("")}</ul>`);
+    const sevZh = { fixed: "已自动修正", notice: "未完成审核", rewrite: "需重写", fallback: "需兜底" };
+    h.push(`<ul class="small">${issues.map((i) => `<li class="${i.severity === "fixed" || i.severity === "notice" ? "muted" : ""}">${esc(i.detail)}
+      <span class="kv">${sevZh[i.severity] || esc(i.severity)}</span></li>`).join("")}</ul>`);
   } else {
     h.push(`<div class="small muted">输出：适合朗读，没有发现出戏或泄露。</div>`);
   }
@@ -417,6 +430,13 @@ function renderPanel() {
 
   // 6. 回应策略
   h.push(`<section><h4>回应策略</h4>`);
+  const rows = modelRows(state.instance.llm, v.models);
+  if (rows.length && usesGemini(state.instance.llm)) {
+    h.push(`<div class="small muted">本轮模型：${rows.map((r) => `${esc(r.stage)} ${esc(r.model)}`).join(" · ")}</div>`);
+    for (const r of rows.filter((x) => x.fellBack)) {
+      h.push(`<div class="warn-box small">本轮 Gemini 不可用，${esc(r.stage)}改用了千问。人工评测时可剔除这一轮。</div>`);
+    }
+  }
   if (plan) {
     h.push(`<label>策略 <select id="p-strategy">${state.strategies.map((s) =>
       `<option value="${s.id}" ${s.id === plan.primary ? "selected" : ""}>${esc(s.name)}（${s.id}）</option>`).join("")}</select></label>

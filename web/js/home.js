@@ -1,7 +1,7 @@
 // 角色实例主页：实例列表 + 创建实例（选择角色卡、音色、基础设定；创建后不可修改）
 import { bindViewMode, isAdvanced } from "./view-mode.js";
 import { api } from "./api.js";
-import { DIRECTOR_ZH, ENGINE_STATUS_ZH, MEMORY_MODE_ZH, capsText, esc, fmtTime, toast } from "./common.js";
+import { DIRECTOR_ZH, ENGINE_STATUS_ZH, MEMORY_MODE_ZH, capsText, esc, fmtTime, llmText, toast, usesGemini } from "./common.js";
 
 const $ = (s) => document.querySelector(s);
 const state = { health: null, roles: [], scenarios: [], engines: [], instances: [] };
@@ -41,6 +41,7 @@ function renderStatus() {
     `<span class="badge">声音线索：${h.ser_provider === "emotion2vec" ? "ASR + emotion2vec" : "ASR"}</span>`,
     `<span class="badge">记忆向量：${esc(h.embed_provider === "hash" ? "字符二元组（离线）" : h.models.embed)}</span>`,
     `<span class="badge">TTS 引擎：${state.engines.filter((e) => e.status === "running").length} 个运行中 / 共 ${state.engines.length} 个</span>`,
+    h.gemini?.configured ? `<span class="badge">Gemini：${esc(h.gemini.model)} · 今日 ${h.gemini.usage?.calls ?? 0} 次${h.gemini.usage?.daily_limit ? ` / 上限 ${h.gemini.usage.daily_limit}` : ""}</span>` : "",
   ].join("");
 }
 
@@ -76,6 +77,7 @@ function renderGrid() {
         <span class="chip ${i.memory_mode === "layered" ? "comfort" : ""}">${esc(MEMORY_MODE_ZH[i.memory_mode])}</span>
         <span class="badge">${esc(engineName(i.tts.engine))} · ${esc(i.tts.voice_id)}</span>
         <span class="badge">${esc(DIRECTOR_ZH[i.tts.director] || i.tts.director)}</span>
+        ${usesGemini(i.llm) ? `<span class="badge ok" title="${esc(llmText(i.llm))}">Gemini</span>` : ""}
         ${i.scenario_id ? `<span class="badge">${esc(scenarioTitle(i.scenario_id))}</span>` : ""}
       </div>
       <div class="small">${i.n_turns} 轮对话<span data-advanced> · ${i.memory_mode === "layered" ? `${i.n_memories} 条记忆` : "不保存长期记忆"}</span>
@@ -179,10 +181,25 @@ async function openDialog(cardId = state.lastCard, scenarioId = state.lastScenar
   $("#c-intro").value = "";
   $("#c-memory").value = "layered";
   $("#c-director").value = "llm";
+  fillLlmSelects();
   $("#c-params").value = "";
   if (isAdvanced()) fillCardDependent();
   syncIntro();
   $("#create-dialog").showModal();
+}
+
+// 各环节模型：默认千问；没配置 GEMINI_API_KEY 时 Gemini 选项不可选
+function fillLlmSelects() {
+  const ready = !!state.health?.gemini?.configured;
+  for (const sel of document.querySelectorAll("#c-llm select")) {
+    sel.replaceChildren(new Option("千问（默认）", "qwen", true, true),
+      Object.assign(new Option(ready ? `Gemini（${state.health.gemini.model}，用量有限）` : "Gemini（未配置 GEMINI_API_KEY）", "gemini"),
+        { disabled: !ready }));
+  }
+}
+
+function llmBinding() {
+  return Object.fromEntries([...document.querySelectorAll("#c-llm select")].map((sel) => [sel.dataset.stage, sel.value]));
 }
 
 function roleOption(card) {
@@ -260,7 +277,7 @@ async function create(e) {
   try {
     const body = { card_id: $("#c-card").value, scenario_id: $("#c-scenario").value || null };
     if (isAdvanced()) {
-      Object.assign(body, { label: $("#c-label").value.trim(), tts: ttsBinding(),
+      Object.assign(body, { label: $("#c-label").value.trim(), tts: ttsBinding(), llm: llmBinding(),
         memory_mode: $("#c-memory").value,
         intro: $("#c-memory").value === "layered" ? $("#c-intro").value.trim() : "" });
     }
@@ -272,18 +289,35 @@ async function create(e) {
   }
 }
 
+function fillModelControls() {
+  const h = state.health;
+  $("#m-ser").checked = h.ser_provider === "emotion2vec";
+  $("#m-rules").checked = h.input_rules;
+  $("#m-guard").value = h.guard_provider;
+  $("#m-source").hidden = h.model_controls?.source !== "ui";  // 界面保存的设置会覆盖 .env
+}
+
 function bindEvents() {
   $("#btn-models").addEventListener("click", async () => {
     try { await loadSettings(); } catch (e) { toast(e.message, true); return; }
     const dialog = $("#model-dialog");
     $("#m-message").textContent = "";
-    $("#m-ser").checked = state.health.ser_provider === "emotion2vec";
-    $("#m-rules").checked = state.health.input_rules;
-    $("#m-guard").value = state.health.guard_provider;
+    fillModelControls();
     dialog.showModal();
     try { await refreshModelEngines(); } catch (e) { $("#m-message").textContent = e.message; }
   });
   $("#m-close").onclick = () => $("#model-dialog").close();
+  $("#m-reset").onclick = async () => {
+    $("#m-reset").disabled = true;
+    $("#m-message").textContent = "正在恢复 .env 中的设置……";
+    try {
+      state.health = await api.resetModelControls();
+      fillModelControls();
+      renderStatus();
+      $("#m-message").textContent = "已恢复为 .env 设置。";
+    } catch (e) { $("#m-message").textContent = e.message; }
+    finally { $("#m-reset").disabled = false; }
+  };
   $("#model-form").onsubmit = async (event) => {
     event.preventDefault();
     $("#m-save").disabled = true;

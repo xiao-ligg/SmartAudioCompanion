@@ -15,13 +15,14 @@ from __future__ import annotations
 
 import json
 import secrets
-from typing import Optional
+from typing import NamedTuple, Optional
 
 from ..cards import Catalog
 from ..llm.client import LLMClient, chat_model
 from ..llm.prompts import format_history, render
 from ..guard.voice import sanitize_voice_instruction
-from ..schemas import (AnalyzeResult, InputVerdict, Perception, RoleCard, StrategyPlan, VoiceEvidence, VoiceStyle)
+from ..schemas import (AnalyzeResult, InputVerdict, Perception, RoleCard, StrategyPlan, TaskScope, VoiceEvidence,
+                       VoiceStyle)
 from .safety import detect_risk
 
 LOW_CONFIDENCE = 0.6
@@ -55,10 +56,20 @@ def analyze(llm: LLMClient, *, catalog: Catalog, role: RoleCard, history: list[t
     return chat_model(llm, messages, AnalyzeResult, model=model)
 
 
+class _ReplanOut(StrategyPlan):
+    """重新规划的输出：规划字段之外，顶层还有按（可能已更正的）意图重新判断的 task_scope。"""
+    task_scope: Optional[TaskScope] = None
+
+
+class ReplanResult(NamedTuple):
+    task_scope: Optional[TaskScope]  # 模型没给出时为 None，调用方沿用原判断
+    plan: StrategyPlan
+
+
 def replan(llm: LLMClient, *, catalog: Catalog, role: RoleCard, history: list[tuple[str, str]],
            user_text: str, evidence: Optional[VoiceEvidence], perception: Perception,
            pinned_strategy: Optional[str] = None, extra_instruction: Optional[str] = None,
-           memory_text: str = "", scenario_context: str = "", model: Optional[str] = None) -> StrategyPlan:
+           memory_text: str = "", scenario_context: str = "", model: Optional[str] = None) -> ReplanResult:
     strategies = list(catalog.strategies.values())
     perception_json = json.dumps(perception.model_dump(exclude={"corrected_by_user"}), ensure_ascii=False, indent=1)
     b = _boundary()
@@ -70,7 +81,8 @@ def replan(llm: LLMClient, *, catalog: Catalog, role: RoleCard, history: list[tu
                                            user_text=_scrub(user_text, b), evidence=evidence, perception=perception,
                                            perception_json=perception_json, extra_instruction=extra_instruction)},
     ]
-    return chat_model(llm, messages, StrategyPlan, model=model)
+    out = chat_model(llm, messages, _ReplanOut, model=model)
+    return ReplanResult(out.task_scope, StrategyPlan.model_validate(out.model_dump(exclude={"task_scope"})))
 
 
 # ---------------------------------------------------------------- 角色边界（输入防护 → 规划要点）

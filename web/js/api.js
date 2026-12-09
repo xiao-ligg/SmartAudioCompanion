@@ -24,6 +24,7 @@ async function request(method, url, body, isForm = false) {
 export const api = {
   health: () => request("GET", "/api/health"),
   setModelControls: (body) => request("PUT", "/api/model-controls", body),
+  resetModelControls: () => request("DELETE", "/api/model-controls"),
   ttsStop: (id) => request("POST", `/api/tts/engines/${encodeURIComponent(id)}/stop`),
   roles: () => request("GET", "/api/roles"),
   createRole: (card) => request("POST", "/api/roles", card),

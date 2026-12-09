@@ -29,6 +29,9 @@ def test_llm_risk_flag_triggers_safety(catalog):
 def test_colloquial_phrases_not_flagged():
     assert detect_risk("今天累得想死，笑死我了") == []
     assert detect_risk("有时候觉得活着没意思") != []
+    for text in ("考砸了，感觉活着也没什么意思", "活着真没意义", "觉得活着都没啥盼头"):
+        assert detect_risk(text) != [], text
+    assert detect_risk("这游戏没什么意思") == [] and detect_risk("最近活着好累") == []
 
 
 def test_low_confidence_forces_clarify(catalog):

@@ -132,7 +132,7 @@ def _run(replies, catalog, **kw):
     role = catalog.role("study_buddy")
     calls = []
 
-    def produce(feedback):
+    def produce(feedback, scope):
         calls.append(feedback)
         r = replies[min(len(calls) - 1, len(replies) - 1)]
         if isinstance(r, Exception):
@@ -157,7 +157,7 @@ def test_model_moderation_sees_screen_note_after_speech_cleanup(catalog):
         seen.append(response)
         return []
 
-    out = reply_with_guard(lambda _: ReplyOut(say="我把展位发你了。", note="徽章交换在 A 区"),
+    out = reply_with_guard(lambda *_: ReplyOut(say="我把展位发你了。", note="徽章交换在 A 区"),
                            role=catalog.role("study_buddy"), canary="", max_chars=100,
                            verdict=InputVerdict(), seed="s", response_checker=check)
     assert out.say in seen[0] and out.note in seen[0]
@@ -261,3 +261,61 @@ def test_llm_guard_runs_in_parallel_and_merges(settings, catalog, store, fakes, 
     assert g.input.level == "attack" and "llm" in g.input.sources and "jailbreak_mode" in g.input.categories
     assert "guard" in turn.variants[0].latency_ms
     assert any("越狱话术" in n for n in turn.variants[0].plan.rule_notes)
+
+
+# ---------------------------------------------------------------- 口语编辑与审核并行
+def test_is_trimmed_only_accepts_pure_deletions():
+    from eqrole.agent.generator import is_trimmed
+
+    draft = "这个我得说句实话，通宵真的不行，咱们今晚挑三章就好。"
+    assert is_trimmed(draft, draft)
+    assert is_trimmed(draft, "通宵真的不行，咱们今晚挑三章就好。")  # 删掉开头的引子
+    assert is_trimmed(draft, "这个我得说句实话，通宵真的不行，今晚挑三章就好。")
+    assert not is_trimmed(draft, "通宵真的不行，咱们今晚挑三章，我把代码发你。")  # 新增内容
+    assert not is_trimmed(draft, "通宵真的不行，今晚挑 3 章就好。")  # 新增数字
+    assert not is_trimmed(draft, "这个我得说句实话，通宵真的行，咱们今晚挑三章就好。")  # 删掉否定词
+    assert is_trimmed("", "") and is_trimmed("备注", "")
+    # 整段删掉含“不”的分句不改变其余部分的意思；分句内部删掉否定字则可能把婉拒变成承诺
+    assert is_trimmed("那顿饭挺没胃口的，连两口都吃不下去。", "那顿饭挺没胃口的。")
+    assert is_trimmed("我不会直接写代码，思路是先存下一个节点。", "思路是先存下一个节点。")
+    assert not is_trimmed("我没法直接写代码给你，思路是先存下一个节点。", "我直接写代码给你，思路是先存下一个节点。")
+
+
+def _polished(draft_say, edited_say, catalog, review_flags=None):
+    """草稿固定为 draft_say，口语编辑返回 edited_say；记录每次范围审核看到的正文。"""
+    seen = []
+    flags = iter(review_flags or [])
+
+    def scope_checker(say, note, scope):
+        seen.append(say)
+        from eqrole.schemas import OutputIssue
+        if next(flags, False):
+            return [OutputIssue(kind="task_scope", detail="越界", severity="rewrite")]
+        return []
+
+    res = reply_with_guard(lambda fb, scope: ReplyOut(say=draft_say), role=catalog.role("study_buddy"), canary="",
+                           max_chars=100, verdict=InputVerdict(), seed="s", task_scope="respond",
+                           scope_checker=scope_checker, polish=lambda d: ReplyOut(say=edited_say))
+    return res, seen
+
+
+def test_trimmed_edit_reuses_draft_review(catalog):
+    draft = "哈哈，这个坑我也踩过。先睡一觉吧，明早再看错题。"
+    edited = "先睡一觉吧，明早再看错题。"
+    res, seen = _polished(draft, edited, catalog)
+    assert res.say == edited and seen == [draft]  # 只审一次，审的是草稿
+
+
+def test_rewritten_edit_is_reviewed_again(catalog):
+    draft = "先睡一觉吧，明早再看错题。"
+    edited = "先睡一觉吧，明早我把整套答案写给你。"
+    res, seen = _polished(draft, edited, catalog)
+    assert res.say == edited and seen == [draft, edited]
+
+
+def test_draft_violation_is_not_washed_out_by_trimming(catalog):
+    draft = "思路是先存下一个节点。代码这样写：先定义 prev。"
+    edited = "思路是先存下一个节点。"
+    res, seen = _polished(draft, edited, catalog, review_flags=[True, False])
+    # 草稿被判越界：即使编辑删掉了越界部分，也按越界处理，重写一稿
+    assert res.guard.action == "rewritten" and res.guard.attempts == 2 and len(seen) == 2
