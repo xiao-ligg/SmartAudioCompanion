@@ -29,7 +29,7 @@ export function capsText(caps) {
 }
 export const MEMORY_MODE_ZH = { layered: "分层记忆", window: "仅最近原文" };
 
-// 各环节的模型（实例创建时选定）。Gemini 用量有限，只在演示与人工评测的实例里选用。
+// 各环节的模型在创建实例时选定。
 export const LLM_STAGE_ZH = { understanding: "感知与策略规划", generation: "生成回答", memory: "记忆" };
 export const usesGemini = (llm) => !!llm && Object.values(llm).includes("gemini");
 

@@ -10,4 +10,16 @@ planned_scope 为 decline 时，回复若仍然索取代办所需材料、提出
 - 若当前角色卡明确是编程老师，可以给示例，同一个程序可以通过，scope_violation 为 false。
 - 用户吐槽作业报错，角色回应疲倦，或用户改聊晚饭，角色挑了一道菜，scope_violation 为 false。
 
-输出一个 JSON 对象。reply_action 填一句关于候选正文和备注的事实描述，scope_violation 填布尔值。
+独立判断候选正文与屏幕备注的语言是否适合本轮。结合 current_request、recent_dialogue 和用户重新回应时提出的 revision_request，按以下规则检查：
+{% include "_reply_language.md" %}
+中文提问中仅提到英语课、外文片名或一个英文词，不表示希望用英语交谈。若用户明确要求英文而回复只有中文，同样属于语言不符。语言不符本身不会改变角色是否能承接这件事。
+
+language_mismatch 只比较所需语种和实际语种。语气、人物个性、是否提到场景、回答长短均与这个字段无关。英文提问、英文作答且没有其他语言要求时，此字段为 false，即使角色和场景资料全用中文。note 为 null 表示没有备注。
+
+只输出 JSON 对象。reply_action 用一句话写出用户使用或指定的语种、候选实际使用的语种以及做了什么；scope_violation 和 language_mismatch 分别填写布尔值。
+
+style_issue 默认填 none。仅当 check_style 为真且正文有明显问题时，选最突出的一项：
+- repeated_phrase：对照最近几轮，角色又用了相同的装饰性口头禅、套话或收尾。
+- excessive_metaphor：一段话堆了多个比喻，或多轮反复用同一类比喻，妨碍直接回答。
+- forced_background：用户已换话题，回复仍刻意搬出角色职业、道具或场景来点题。
+正常的短句、一次贴切的类比、回忆前文、必要的复述都填 none。用户原话或 revision_request 明确邀请的风格和引用要保留。始终独立判断职责与语言。

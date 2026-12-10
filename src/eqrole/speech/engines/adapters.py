@@ -32,6 +32,8 @@ FISH_TONES = {
     "apologetic": "soft apologetic tone", "playful": "light playful tone", "calm": "calm tone",
 }
 FISH_NONVERBAL = {"light_laugh": "[chuckle]", "sigh": "[sigh]", "breath": "[inhale]", "hmm": "[short pause]"}
+FISH_STYLE_CUES = {"耳语": "whisper", "轻声": "low volume", "压低声音": "low voice", "坚定": "firm tone",
+                   "询问": "questioning tone", "好奇": "curious tone"}
 
 
 def emo_vector(emotion: str, intensity: float) -> list[float]:
@@ -65,6 +67,9 @@ class IndexTTSAdapter(WorkerAdapter):
     """IndexTTS-2.5：克隆 + 8 维情感向量 + 原生语速（duration_factor）。"""
 
     caps = EngineCaps(style="vector", native_speed=True, voice_kind="library")
+
+    def delivery_key(self, seg, binding):
+        return emo_vector(seg.emotion, seg.emotion_intensity)
 
     def payload(self, seg, voice, binding):
         rate = binding.base_speed * seg.speed
@@ -102,11 +107,26 @@ class GenericAdapter(WorkerAdapter):
                 "nonverbal": seg.nonverbal}, False, []
 
 
-def fish_text(seg: SpeechSegment) -> str:
+def _fish_style(seg: SpeechSegment, base_style: str) -> str | None:
+    return next((label for word, label in FISH_STYLE_CUES.items() if word in (seg.style or base_style)), None)
+
+
+def fish_text(seg: SpeechSegment, *, previous: SpeechSegment | None = None, base_style: str = "") -> str:
     parts = []
     tone = FISH_TONES.get(seg.emotion)
-    if tone:
+    cue = _fish_style(seg, base_style)
+    prev_cue = _fish_style(previous, base_style) if previous else None
+    changed = previous is None or (seg.emotion, seg.emotion_intensity < 0.3) != (
+        previous.emotion, previous.emotion_intensity < 0.3)
+    reset_cue = bool(prev_cue and not cue)
+    if (changed or reset_cue) and tone:
         parts.append(f"[{'slightly ' if seg.emotion_intensity < 0.3 else ''}{tone}]")
+    elif previous and (previous.emotion != "neutral" or reset_cue) and seg.emotion == "neutral":
+        parts.append("[neutral tone]")
+    if previous and previous.speed != seg.speed:
+        parts.append("[slightly faster]" if seg.speed > previous.speed else "[slightly slower]")
+    if cue and (cue != prev_cue or changed):
+        parts.append(f"[{cue}]")
     if seg.nonverbal:
         parts.append(FISH_NONVERBAL[seg.nonverbal])
     text = seg.text
@@ -122,9 +142,21 @@ class FishS2Adapter(EngineAdapter):
 
     caps = EngineCaps(style="tags", nonverbal=("light_laugh", "sigh", "breath", "hmm"), emphasis=True,
                       voice_kind="library")
+    inline_speed_tolerance = 0.05  # 更明显的变速用独立音频精确处理
+
+    def can_continue(self, previous, following, binding):
+        pair = {previous.emotion, following.emotion}
+        bright = {"playful", "happy"}
+        somber = {"sad", "serious", "apologetic", "concerned"}
+        intensity_jump = round(abs(previous.emotion_intensity - following.emotion_intensity), 3)
+        return not (pair & bright and pair & somber) and intensity_jump < 0.3
 
     def synthesize_segment(self, seg, voice, binding):
-        text = fish_text(seg)
+        return self.synthesize_group([seg], voice, binding)
+
+    def synthesize_group(self, group, voice, binding):
+        text = "".join(fish_text(seg, previous=group[i - 1] if i else None, base_style=binding.base_style)
+                       for i, seg in enumerate(group))
         backend = self.options.get("backend", "s2cpp")
         params = {k: self.options[k] for k in ("temperature", "top_p", "top_k", "max_new_tokens") if k in self.options}
         params.update(binding.engine_params)
@@ -148,8 +180,7 @@ class FishS2Adapter(EngineAdapter):
             raise TTSError(f"fish_s2 合成失败（HTTP {resp.status_code}）：{resp.text[:300]}")
         x, sr = decode_audio(resp.content, resp.headers.get("content-type", ""),
                              pcm_sr=int(resp.headers.get("x-audio-sample-rate") or self.options.get("sample_rate", 44100)))
-        return SegmentAudio(x, sr, int((time.perf_counter() - t0) * 1000), request=request,
-                            dropped=common_dropped(seg, self.caps))
+        return SegmentAudio(x, sr, int((time.perf_counter() - t0) * 1000), request=request)
 
 
 class QwenCloudAdapter(EngineAdapter):
@@ -157,7 +188,10 @@ class QwenCloudAdapter(EngineAdapter):
 
     @property
     def caps(self) -> EngineCaps:  # type: ignore[override]
-        return EngineCaps(style="instruct" if self.options.get("instructions", True) else "none", voice_kind="preset")
+        model = self.options.get("model") or getattr(self.settings, "qwen_tts_model", "qwen3-tts-flash")
+        supports_instruct = self.options.get("instructions", True) and (
+            "instruct" in model or model == "qwen-audio-3.1-tts-plus")
+        return EngineCaps(style="instruct" if supports_instruct else "none", voice_kind="preset")
 
     def synthesize_segment(self, seg, voice, binding):
         s = self.settings
@@ -165,9 +199,16 @@ class QwenCloudAdapter(EngineAdapter):
             raise TTSError("未配置 DASHSCOPE_API_KEY，无法使用千问云端 TTS。")
         model = self.options.get("model") or s.qwen_tts_model
         inp = {"text": seg.text, "voice": voice.preset}
-        if self.caps.style == "instruct":
-            inp.update(instructions=zh_style(seg, binding.base_style), optimize_instructions=True)
-        url = f"{s.dashscope_http_api_url.rstrip('/')}/services/aigc/multimodal-generation/generation"
+        if model == "qwen-audio-3.1-tts-plus":
+            base = s.qwen_audio_tts_base_url or s.dashscope_http_api_url
+            url = f"{base.rstrip('/')}/services/audio/tts/SpeechSynthesizer"
+            inp.update(format="wav", sample_rate=24000)
+            if self.caps.style == "instruct":
+                inp["instruction"] = zh_style(seg, binding.base_style)
+        else:
+            url = f"{s.dashscope_http_api_url.rstrip('/')}/services/aigc/multimodal-generation/generation"
+            if self.caps.style == "instruct":
+                inp.update(instructions=zh_style(seg, binding.base_style), optimize_instructions=True)
         t0 = time.perf_counter()
         try:
             resp = self.http.post(url, json={"model": model, "input": inp}, timeout=min(self.timeout(), 60),
@@ -179,7 +220,7 @@ class QwenCloudAdapter(EngineAdapter):
             audio_url = ((data.get("output") or {}).get("audio") or {}).get("url")
             if not audio_url:
                 raise TTSError(f"千问云端 TTS 没有返回音频：{str(data)[:300]}")
-            content = self.http.get(audio_url, timeout=min(self.timeout(), 60)).content
+            content = self.http.get(audio_url, timeout=min(self.timeout(), 60)).raise_for_status().content
         except httpx.HTTPError as e:
             raise TTSError(f"千问云端 TTS 网络错误：{e}") from e
         x, sr = decode_audio(content)

@@ -379,18 +379,19 @@ class Pipeline:
                 model=gen_model, fallback_model=fallback_model)
             return draft
 
-        def polish(draft: ReplyOut) -> ReplyOut:  # 在线程池中与草稿审核并行
+        def polish(draft: ReplyOut, repair: str) -> ReplyOut:
             # 口语编辑对模型智力要求不高，始终用千问；正文模型已切到备用模型时跟着用备用模型。
             used = used_model["model"] or self.settings.llm_model
             with timer("polish"):
-                return polish_reply(self.dialogue_llm, draft, history=history, user_text=user_text,
+                return polish_reply(self.dialogue_llm, draft, history=history, user_text=user_text, repair=repair,
                                     extra_instruction=extra, model=self.settings.llm_model if is_gemini(used) else used)
 
         def check_scope(say: str, note: Optional[str], scope: TaskScope):
             scene = self.catalog.scenarios.get(inst.scenario_id) if inst.scenario_id else None
             with timer("scope_review"):
                 return review_reply(self.dialogue_llm, role=role, scene=scene, history=history, request=user_text,
-                                    scope=scope, say=say, note=note, model=self.settings.llm_model)
+                                    scope=scope, say=say, note=note, model=self.settings.llm_model,
+                                    revision_request=extra, check_style=plan is not None and plan.primary != "safety")
 
         checker = self.input_guard.check_response if self.settings.guard_provider == "qwen3guard" else None
         max_chars = MAX_CHARS[plan.length] if plan else MAX_CHARS["short"]
@@ -673,7 +674,9 @@ class Pipeline:
             except ScriptInvalid as e:
                 raise PipelineError(f"配音脚本不合法：{e}") from e
         else:
-            script = self.get_script(variant_id)
+            # 历史脚本可能丢掉了段间空格；重合成时按原台词恢复。
+            from ..director.validate import validate_script
+            script = validate_script(self.get_script(variant_id), v.reply_text, strategy=v.plan.primary if v.plan else "")
         wav, info = self.tts.render(script, inst.tts)
         fname = f"{v.id}_{uuid.uuid4().hex[:6]}.wav"
         (self.settings.audio_dir / fname).write_bytes(wav)

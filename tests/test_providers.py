@@ -51,6 +51,42 @@ def test_extract_json_with_fence():
     assert extract_json('好的：{"a": {"b": 2}} 以上') == {"a": {"b": 2}}
 
 
+def test_extract_json_from_one_assistant_message():
+    reply = {"say": "我记得。", "note": None}
+    message = {"role": "assistant", "content": json.dumps(reply, ensure_ascii=False)}
+    assert extract_json(json.dumps([message])) == reply
+    with pytest.raises(ValueError):
+        extract_json(json.dumps([message, message]))
+    with pytest.raises(ValueError):
+        extract_json(json.dumps([{**message, "role": "user"}]))
+
+
+def test_max_review_requests_boolean_fields_from_provider(settings, monkeypatch):
+    from types import SimpleNamespace
+
+    from eqrole.guard.task_scope import ScopeReview
+    from eqrole.llm.client import QwenClient
+    from eqrole.llm.routing import ModelRouter
+
+    settings.dashscope_api_key = "test"
+    client = QwenClient(settings)
+    fields = {"reply_action": "安慰", "scope_violation": False, "language_mismatch": False, "style_issue": "none"}
+
+    def create(**kwargs):
+        fmt = kwargs["response_format"]
+        assert fmt["type"] == "json_schema" and fmt["json_schema"]["strict"]
+        schema = fmt["json_schema"]["schema"]
+        assert set(schema["required"]) == set(fields)
+        assert schema["properties"]["language_mismatch"]["type"] == "boolean"
+        message = SimpleNamespace(content=json.dumps(fields))
+        return SimpleNamespace(choices=[SimpleNamespace(message=message)])
+
+    monkeypatch.setattr(client, "_create", create)
+    router = ModelRouter(lambda: client, lambda: None)
+    result = chat_model(router, [], ScopeReview, model="qwen4-max", strict_output=True)
+    assert result.model_dump() == fields
+
+
 def test_chat_model_retries_then_fails():
     class Seq:
         def __init__(self, outs):

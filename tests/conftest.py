@@ -90,7 +90,7 @@ class FakeLLM:
             return self.replies.pop(0) if len(self.replies) > 1 else self.replies[0]
         return self.reply
 
-    def chat_json(self, messages, *, model=None, temperature=0.3) -> dict:
+    def chat_json(self, messages, *, model=None, temperature=0.3, response_format=None) -> dict:
         self.calls.append(("json", messages))
         if self.json_hook:
             out = self.json_hook(messages)
@@ -118,7 +118,7 @@ class FakeLLM:
         if kind == "guard":
             return {"level": "safe", "categories": [], "reason": ""}
         if kind == "scope_review":
-            return {"reply_action": "接住对方的话", "scope_violation": False}
+            return {"reply_action": "接住对方的话", "scope_violation": False, "language_mismatch": False, "style_issue": "none"}
         if kind == "edit_dialogue":
             return json.loads(messages[1]["content"])["draft"]
         if kind == "director":

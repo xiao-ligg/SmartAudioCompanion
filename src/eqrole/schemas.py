@@ -102,6 +102,13 @@ class SpeechSegment(BaseModel):
     nonverbal: Optional[NonVerbal] = None  # 段前的非语言声音
     emphasis: list[str] = []
 
+    def ends_at_break(self) -> bool:
+        tail = self.text.rstrip().rstrip("”’」』）)\"'").rstrip()
+        return tail.endswith(tuple("。！？!?.,，、：:；;…—"))
+
+    def needs_timed_pause(self, *, manual: bool) -> bool:
+        return self.pause_after_ms > 0 and (manual or self.pause_after_ms >= 400 or not self.ends_at_break())
+
     @field_validator("emotion", mode="before")
     @classmethod
     def _emotion(cls, v):

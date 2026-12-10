@@ -1,4 +1,4 @@
-"""LLM 配音导演：千问结构化输出（DIRECTOR_MODEL，默认 qwen-flash）。"""
+"""LLM 配音导演：千问结构化输出（DIRECTOR_MODEL，默认 qwen3.8-flash）。"""
 
 from __future__ import annotations
 

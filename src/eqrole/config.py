@@ -30,10 +30,11 @@ class Settings(BaseSettings):
     dashscope_api_key: str = ""
     dashscope_base_url: str = "https://dashscope.aliyuncs.com/compatible-mode/v1"
     dashscope_http_api_url: str = "https://dashscope.aliyuncs.com/api/v1"
-    llm_model: str = "qwen-plus"
-    analyze_model: str = "qwen-flash"  # 感知与策略规划
+    qwen_audio_tts_base_url: str = ""  # Qwen-Audio 专属工作空间的 /api/v1 地址
+    llm_model: str = "qwen4-max"
+    analyze_model: str = "qwen3.8-flash"  # 感知与策略规划
     asr_model: str = "qwen3-asr-flash"
-    director_model: str = "qwen-flash"  # 配音导演：要快
+    director_model: str = "qwen3.8-flash"  # 配音导演：要快
     llm_timeout_s: float = 60.0
     dialogue_timeout_s: float = Field(default=15.0, gt=0)  # 交互中生成、口语编辑、范围审核每次调用的超时
     planning_timeout_s: float = Field(default=30.0, gt=0)  # 感知与策略规划：输出最长且没有备用模型，单独放宽
@@ -76,11 +77,11 @@ class Settings(BaseSettings):
     guard_quant: Literal["none", "4bit", "8bit"] = "none"  # transformers 后端的 bitsandbytes 量化
     guard_url: str = "http://127.0.0.1:9201/v1"  # openai 后端的地址
     guard_served_model: str = "qwen3guard"  # openai 后端的模型名
-    guard_llm_model: str = "qwen-plus"  # guard_provider=llm 时用于分类的千问模型
+    guard_llm_model: str = "qwen4-max"  # guard_provider=llm 时用于分类的千问模型
     dashscope_data_inspection: bool = False  # 开启百炼内容安全（需先在控制台授权）
 
     # ---- 记忆 ----
-    memory_model: str = "qwen-plus"  # 记忆抽取 / 摘要 / 反思
+    memory_model: str = "qwen4-max"  # 记忆抽取 / 摘要 / 反思
     memory_async: bool = True  # 记忆整理在后台线程执行（同步测试设为 False）
     embed_provider: Literal["dashscope", "none"] = "dashscope"  # none 或未配置 Key 时退回字符二元组向量
     embed_model: str = "text-embedding-v4"

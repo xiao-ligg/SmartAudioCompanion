@@ -26,10 +26,10 @@ def test_export_marks_gemini_fallback(pipeline, fakes, monkeypatch):
     pipeline.settings.gemini_api_key = "g-test"
     original = fakes["llm"].chat_json
 
-    def flaky(messages, *, model=None, temperature=0.3):
+    def flaky(messages, *, model=None, temperature=0.3, response_format=None):
         if model and model.startswith("gemini:"):
             raise LLMUnavailable("超时")
-        return original(messages, model=model, temperature=temperature)
+        return original(messages, model=model, temperature=temperature, response_format=response_format)
 
     monkeypatch.setattr(fakes["llm"], "chat_json", flaky)
     inst = pipeline.create_instance("study_buddy", llm=LLMBinding(understanding="gemini"))

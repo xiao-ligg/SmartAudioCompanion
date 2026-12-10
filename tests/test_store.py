@@ -145,7 +145,7 @@ def test_v4_database_gains_model_columns(store, catalog, tmp_path):
 
     inst = _instance(store, catalog)
     t = store.add_turn(Turn(id=new_id("t"), instance_id=inst.id, idx=0, user_text="x"))
-    store.add_variant(Variant(id=new_id("v"), turn_id=t.id, reply_text="y", models={"understanding": "qwen-flash"}))
+    store.add_variant(Variant(id=new_id("v"), turn_id=t.id, reply_text="y", models={"understanding": "qwen3.8-flash"}))
     with sqlite3.connect(store.db_path) as conn:  # 退回 v4 结构
         conn.execute("ALTER TABLE instances DROP COLUMN llm")
         conn.execute("ALTER TABLE variants DROP COLUMN models")

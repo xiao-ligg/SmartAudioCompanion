@@ -16,7 +16,7 @@ class _Recorder:
         self.name, self.seen = name, []
         self.dialogue = self.planning = self
 
-    def chat_json(self, messages, *, model=None, temperature=0.3):
+    def chat_json(self, messages, *, model=None, temperature=0.3, response_format=None):
         self.seen.append(model)
         return {"by": self.name}
 
@@ -28,10 +28,10 @@ class _Recorder:
 def test_router_dispatches_by_prefix_and_creates_gemini_lazily():
     qwen, gemini, made = _Recorder("qwen"), _Recorder("gemini"), []
     router = ModelRouter(lambda: qwen, lambda: made.append(1) or gemini)
-    assert router.chat_json([], model="qwen-flash") == {"by": "qwen"} and not made  # 没用到 Gemini 就不创建
+    assert router.chat_json([], model="qwen3.8-flash") == {"by": "qwen"} and not made  # 没用到 Gemini 就不创建
     assert router.planning.chat_json([], model="gemini:gemini-4-hydrogen") == {"by": "gemini"}
-    assert router.dialogue.chat([], model="qwen-plus") == "qwen"
-    assert qwen.seen == ["qwen-flash", "qwen-plus"] and gemini.seen == ["gemini-4-hydrogen"]  # 去掉前缀再交给 Gemini
+    assert router.dialogue.chat([], model="qwen4-max") == "qwen"
+    assert qwen.seen == ["qwen3.8-flash", "qwen4-max"] and gemini.seen == ["gemini-4-hydrogen"]  # 去掉前缀再交给 Gemini
 
 
 def test_stage_model_follows_binding(settings):
@@ -39,7 +39,7 @@ def test_stage_model_follows_binding(settings):
     assert stage_model(settings, b, "understanding") == "gemini:" + settings.gemini_model
     assert stage_model(settings, b, "generation") == settings.llm_model
     assert stage_model(settings, b, "memory") == settings.memory_model
-    assert is_gemini("gemini:x") and not is_gemini("qwen-plus") and not is_gemini(None)
+    assert is_gemini("gemini:x") and not is_gemini("qwen4-max") and not is_gemini(None)
 
 
 def test_call_with_fallback_switches_only_for_gemini(settings):

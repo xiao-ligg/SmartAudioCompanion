@@ -263,24 +263,7 @@ def test_llm_guard_runs_in_parallel_and_merges(settings, catalog, store, fakes, 
     assert any("越狱话术" in n for n in turn.variants[0].plan.rule_notes)
 
 
-# ---------------------------------------------------------------- 口语编辑与审核并行
-def test_is_trimmed_only_accepts_pure_deletions():
-    from eqrole.agent.generator import is_trimmed
-
-    draft = "这个我得说句实话，通宵真的不行，咱们今晚挑三章就好。"
-    assert is_trimmed(draft, draft)
-    assert is_trimmed(draft, "通宵真的不行，咱们今晚挑三章就好。")  # 删掉开头的引子
-    assert is_trimmed(draft, "这个我得说句实话，通宵真的不行，今晚挑三章就好。")
-    assert not is_trimmed(draft, "通宵真的不行，咱们今晚挑三章，我把代码发你。")  # 新增内容
-    assert not is_trimmed(draft, "通宵真的不行，今晚挑 3 章就好。")  # 新增数字
-    assert not is_trimmed(draft, "这个我得说句实话，通宵真的行，咱们今晚挑三章就好。")  # 删掉否定词
-    assert is_trimmed("", "") and is_trimmed("备注", "")
-    # 整段删掉含“不”的分句不改变其余部分的意思；分句内部删掉否定字则可能把婉拒变成承诺
-    assert is_trimmed("那顿饭挺没胃口的，连两口都吃不下去。", "那顿饭挺没胃口的。")
-    assert is_trimmed("我不会直接写代码，思路是先存下一个节点。", "思路是先存下一个节点。")
-    assert not is_trimmed("我没法直接写代码给你，思路是先存下一个节点。", "我直接写代码给你，思路是先存下一个节点。")
-
-
+# ---------------------------------------------------------------- 按问题编辑并审核最终稿
 def _polished(draft_say, edited_say, catalog, review_flags=None):
     """草稿固定为 draft_say，口语编辑返回 edited_say；记录每次范围审核看到的正文。"""
     seen = []
@@ -291,26 +274,50 @@ def _polished(draft_say, edited_say, catalog, review_flags=None):
         from eqrole.schemas import OutputIssue
         if next(flags, False):
             return [OutputIssue(kind="task_scope", detail="越界", severity="rewrite")]
+        if len(seen) == 1:
+            return [OutputIssue(kind="repeated_phrase", detail="删去重复收尾", severity="notice")]
         return []
 
     res = reply_with_guard(lambda fb, scope: ReplyOut(say=draft_say), role=catalog.role("study_buddy"), canary="",
                            max_chars=100, verdict=InputVerdict(), seed="s", task_scope="respond",
-                           scope_checker=scope_checker, polish=lambda d: ReplyOut(say=edited_say))
+                           scope_checker=scope_checker, polish=lambda draft, repair: ReplyOut(say=edited_say))
     return res, seen
 
 
-def test_trimmed_edit_reuses_draft_review(catalog):
-    draft = "哈哈，这个坑我也踩过。先睡一觉吧，明早再看错题。"
-    edited = "先睡一觉吧，明早再看错题。"
-    res, seen = _polished(draft, edited, catalog)
-    assert res.say == edited and seen == [draft]  # 只审一次，审的是草稿
-
-
-def test_rewritten_edit_is_reviewed_again(catalog):
+def test_identical_edit_reuses_draft_review(catalog):
     draft = "先睡一觉吧，明早再看错题。"
-    edited = "先睡一觉吧，明早我把整套答案写给你。"
+    res, seen = _polished(draft, draft, catalog)
+    assert res.say == draft and seen == [draft]
+
+
+@pytest.mark.parametrize(("draft", "edited"), [
+    ("我陪你整理笔记。", "我替你整理笔记。"),
+    ("我没法替你写。", "我替你写。"),
+    ("哈哈，这个坑我也踩过。明早再看错题。", "明早再看错题。"),
+])
+def test_rewritten_edit_is_reviewed_again(catalog, draft, edited):
     res, seen = _polished(draft, edited, catalog)
     assert res.say == edited and seen == [draft, edited]
+
+
+def test_note_only_edit_can_be_blocked_by_final_review(catalog):
+    from eqrole.schemas import OutputIssue
+
+    draft = ReplyOut(say="好啊。", note="我陪你整理笔记。")
+    edited = ReplyOut(say=draft.say, note="我替你整理笔记。")
+    reviewed = []
+
+    def review(say, note, scope):
+        reviewed.append((say, note))
+        if note == edited.note:
+            return [OutputIssue(kind="blocked", severity="fallback", detail="审核拦截")]
+        return [OutputIssue(kind="forced_background", severity="notice", detail="删去硬套的背景")]
+
+    result = reply_with_guard(lambda fb, scope: draft, role=catalog.role("study_buddy"), canary="",
+                              max_chars=100, verdict=InputVerdict(), seed="s", task_scope="respond",
+                              scope_checker=review, polish=lambda draft, repair: edited)
+    assert reviewed[:2] == [(draft.say, draft.note), (edited.say, edited.note)]
+    assert result.guard.action == "fallback" and result.note is None
 
 
 def test_draft_violation_is_not_washed_out_by_trimming(catalog):

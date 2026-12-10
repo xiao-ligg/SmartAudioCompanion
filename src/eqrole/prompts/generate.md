@@ -50,6 +50,7 @@
 {% endif %}
 
 【输出要求】
+{% include "_reply_language.md" %}
 {% include "_conversation_background.md" %}
 {% if plan.background_details %}
 本轮可用到的资料：{{ plan.background_details | join("；") }}。只在有助于回答时说出口。

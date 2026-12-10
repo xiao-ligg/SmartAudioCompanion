@@ -2,6 +2,7 @@ import json
 import socket
 import sys
 
+import httpx
 import numpy as np
 import pytest
 import yaml
@@ -10,7 +11,7 @@ from eqrole.config import PROJECT_ROOT
 from eqrole.director.rules import plain_script, rule_script, split_sentences
 from eqrole.director.validate import ScriptInvalid, validate_script
 from eqrole.schemas import SpeechScript, SpeechSegment, StrategyPlan, TTSBinding, VoiceStyle
-from eqrole.speech.audio_utils import read_wav
+from eqrole.speech.audio_utils import pcm16_to_wav, read_wav
 from eqrole.speech.base import TTSError
 from eqrole.speech.engines.adapters import emo_vector, fish_text
 from eqrole.speech.engines.registry import EngineRegistry
@@ -24,6 +25,39 @@ def seg(text, **kw):
     return SpeechSegment(text=text, **kw)
 
 
+@pytest.mark.parametrize("engine,model,voice,path", [
+    ("qwen_cloud", "qwen3-tts-flash", "Cherry", "/services/aigc/multimodal-generation/generation"),
+    ("qwen_cloud_plus", "qwen-audio-3.1-tts-plus", "longanlingxin_v3.1", "/services/audio/tts/SpeechSynthesizer"),
+])
+def test_cloud_speech_protocol(pipeline, engine, model, voice, path):
+    adapter = pipeline.tts.adapter(engine)
+    adapter.settings.dashscope_api_key = "test"
+    adapter.settings.qwen_audio_tts_base_url = "https://workspace.example/api/v1"
+    wav = pcm16_to_wav(bytes(480), 24000)
+
+    def handle(req):
+        if req.method == "GET":
+            assert "Authorization" not in req.headers
+            return httpx.Response(200, content=wav)
+        assert req.url.path.endswith(path)
+        body = json.loads(req.content)
+        assert body["model"] == model
+        inp = body["input"]
+        assert inp["text"] == "你好。" and inp["voice"] == voice
+        if engine == "qwen_cloud_plus":
+            assert req.url.host == "workspace.example"
+            assert inp["instruction"] and inp["format"] == "wav" and inp["sample_rate"] == 24000
+        else:
+            assert set(inp) == {"text", "voice"}
+        return httpx.Response(200, json={"output": {"audio": {"url": "https://media.example/speech.wav"}}})
+
+    binding = TTSBinding(engine=engine, voice_id=voice, base_style="温柔")
+    with httpx.Client(transport=httpx.MockTransport(handle)) as adapter.http:
+        ref = pipeline.tts.registry.resolve_voice(engine, voice)
+        audio = adapter.synthesize_segment(seg("你好。"), ref, binding)
+        assert audio.sr == 24000
+
+
 # ---------------------------------------------------------------- 导演：规则 / plain / 校验
 def test_split_sentences_is_lossless():
     for text in ["……嗯，好吧。那今晚先看错题？好！", SAY, "没有标点的一句话", "一。二。三。四。五。六。"]:
@@ -35,9 +69,9 @@ def test_rule_and_plain_directors():
     plan = StrategyPlan(primary="comfort", voice_style=VoiceStyle(speech_rate=-15, instruction="温柔、语速稍慢"))
     b = TTSBinding(engine="fake", voice_id="tone_a", base_style="亲切自然")
     s = rule_script(SAY, plan=plan, perception=None, binding=b, card_id="study_buddy")
-    assert [g.emotion for g in s.segments] == ["concerned", "concerned"]
-    assert s.segments[0].speed == 0.85 and s.segments[0].pause_after_ms == 350 and s.segments[-1].pause_after_ms == 0
-    assert "询问" in s.segments[1].style and s.response_strategy == ["comfort"]
+    assert [g.emotion for g in s.segments] == ["concerned"]
+    assert s.segments[0].speed == 0.85 and s.segments[0].pause_after_ms == 0
+    assert s.segments[0].text == SAY and s.response_strategy == ["comfort"]
     p = plain_script(SAY, plan=plan, perception=None, binding=b, card_id="study_buddy")
     assert len(p.segments) == 1 and p.segments[0].style == "亲切自然" and p.director == "plain"
 
@@ -157,6 +191,54 @@ def test_render_applies_speed_pause_and_resample(pipeline):
     a, b = info.segments
     assert sr == 24000 and b.duration_s == pytest.approx(a.duration_s / 0.85, rel=0.05)
     assert info.duration_s == pytest.approx(a.duration_s + 0.5 + b.duration_s, abs=0.02)
+
+
+def test_automatic_director_preserves_words_and_manual_controls():
+    parts = SpeechScript(segments=[seg("We can.", pause_after_ms=150), seg("Take our time.")])
+    say = "We can. Take our time."
+    auto = validate_script(parts, say, automatic=True)
+    assert [s.text for s in auto.segments] == [say]
+    manual = validate_script(parts, say)
+    assert "".join(s.text for s in manual.segments) == say
+    assert manual.segments[0].pause_after_ms == 150
+    parts.segments[0].text = "We can"
+    parts.segments[1].emotion = "serious"
+    with pytest.raises(ScriptInvalid, match="词句中间"):
+        validate_script(parts, "We can Take our time.", automatic=True)
+
+
+@pytest.mark.parametrize("engine", ["qwen3_tts_custom", "qwen3_tts_clone", "indextts25", "voxcpm2", "qwen_cloud", "fish_s2"])
+def test_adapter_groups_follow_controls(pipeline, engine):
+    adapter = pipeline.tts.adapter(engine)
+    binding = TTSBinding(engine=engine, voice_id="sample")
+    first, second = seg("我在呢。", emotion="warm"), seg("你慢慢说。", emotion="warm")
+    def count(manual=False):
+        return len(list(adapter.groups([first, second], binding, manual=manual)))
+    assert count() == 1
+    second.emotion = "encouraging"
+    assert count() == (1 if engine == "fish_s2" else 2)
+    first.emotion, second.emotion = "sad", "happy"
+    assert count() == 2
+    first.emotion = second.emotion
+    first.pause_after_ms = 160
+    assert count(manual=True) == 2
+    first.pause_after_ms = 650
+    assert count() == 2
+    first.pause_after_ms, second.speed = 0, 1.12
+    assert count() == 2
+
+
+@pytest.mark.parametrize("backend", ["s2cpp", "audiocpp"])
+def test_fish_marks_transitions_inside_one_request(pipeline, fakes, backend):
+    pipeline.tts.adapter("fish_s2").options["backend"] = backend
+    script = SpeechScript(segments=[seg("先坐一会儿。", emotion="calm", style="轻声"),
+                                    seg("我陪你慢慢聊。", emotion="warm", emphasis=["慢慢"], speed=1.04)])
+    _, info = _render(pipeline, "fish_s2", "xiaozhou_f", script)
+    assert len(fakes["workers"].requests) == len(info.segments) == 1
+    actual = info.segments[0]
+    assert actual.text == "先坐一会儿。我陪你慢慢聊。"
+    assert (actual.request.get("text") or actual.request["input"]) == (
+        "[calm tone] [low volume] 先坐一会儿。[warm gentle tone] [slightly faster] 我陪你[emphasis]慢慢聊。")
 
 
 def test_worker_errors_are_reported(pipeline, fakes):

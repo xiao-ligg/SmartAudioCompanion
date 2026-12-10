@@ -57,32 +57,46 @@ class LLMClient(Protocol):
              temperature: float = 0.7, max_tokens: Optional[int] = None) -> str: ...
 
     def chat_json(self, messages: list[Message], *, model: Optional[str] = None,
-                  temperature: float = 0.3) -> dict: ...
+                  temperature: float = 0.3, response_format: Optional[dict] = None) -> dict: ...
 
 
 _FENCE = re.compile(r"^```(?:json)?\s*|\s*```$", re.MULTILINE)
 
 
 def extract_json(text: str) -> dict:
-    """容错解析：去掉 ``` 代码块包裹，截取第一个 { 到最后一个 }。"""
+    """提取业务 JSON 对象，兼容模型把结果包装为一条 assistant 消息。"""
     cleaned = _FENCE.sub("", text.strip())
     try:
-        return json.loads(cleaned)
+        data = json.loads(cleaned)
     except json.JSONDecodeError:
         start, end = cleaned.find("{"), cleaned.rfind("}")
-        if start >= 0 and end > start:
-            return json.loads(cleaned[start:end + 1])
-        raise
+        if start < 0 or end <= start:
+            raise
+        data = json.loads(cleaned[start:end + 1])
+    match data:
+        case [{"role": "assistant", "content": str(content)}]:
+            data = json.loads(_FENCE.sub("", content.strip()))
+    if not isinstance(data, dict):
+        raise ValueError("需要单个 JSON 对象")
+    return data
 
 
 def chat_model(llm: LLMClient, messages: list[Message], model_cls: type[T], *,
-               model: Optional[str] = None, temperature: float = 0.3, retries: int = 1) -> T:
+               model: Optional[str] = None, temperature: float = 0.3, retries: int = 1,
+               strict_output: bool = False) -> T:
     """请求 JSON 并用 pydantic 校验；失败时把错误反馈给模型重试。"""
     msgs = list(messages)
+    options = {}
+    if strict_output and model == "qwen4-max":
+        schema = model_cls.model_json_schema()
+        schema["additionalProperties"] = False
+        options["response_format"] = {"type": "json_schema", "json_schema": {
+            "name": model_cls.__name__, "schema": schema, "strict": True,
+        }}
     last_err: Exception | None = None
     for _ in range(retries + 1):
         try:
-            data = llm.chat_json(msgs, model=model, temperature=temperature)
+            data = llm.chat_json(msgs, model=model, temperature=temperature, **options)
             return model_cls.model_validate(data)
         except (ValidationError, json.JSONDecodeError, ValueError) as e:
             last_err = e
@@ -163,12 +177,12 @@ class QwenClient:
         return (resp.choices[0].message.content or "").strip()
 
     def chat_json(self, messages: list[Message], *, model: Optional[str] = None,
-                  temperature: float = 0.3) -> dict:
+                  temperature: float = 0.3, response_format: Optional[dict] = None) -> dict:
         resp = self._create(
             model=model or self.settings.analyze_model,
             messages=messages,
             temperature=temperature,
-            response_format={"type": "json_object"},
+            response_format=response_format or {"type": "json_object"},
             **({"max_tokens": self.json_token_limit} if self.json_token_limit else {}),
         )
         return extract_json(resp.choices[0].message.content or "")
@@ -223,5 +237,6 @@ class GeminiClient(QwenClient):
                             max_tokens=max_tokens)
 
     def chat_json(self, messages: list[Message], *, model: Optional[str] = None,
-                  temperature: float = 0.3) -> dict:
-        return super().chat_json(messages, model=model or self.settings.gemini_model, temperature=temperature)
+                  temperature: float = 0.3, response_format: Optional[dict] = None) -> dict:
+        return super().chat_json(messages, model=model or self.settings.gemini_model, temperature=temperature,
+                                 response_format=response_format)

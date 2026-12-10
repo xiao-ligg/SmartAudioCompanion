@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>我的对话 · 语音陪伴</title>
   <link rel="stylesheet" href="css/style.css">
-  <script type="module" src="js/home.js"></script>
+  <script type="module" src="js/v2/home.js"></script>
 </head>
 <body>
 <header class="topbar">
@@ -102,7 +102,7 @@
           <label>感知与策略规划 <select id="c-llm-understanding" data-stage="understanding"></select></label>
           <label>生成回答 <select id="c-llm-generation" data-stage="generation"></select></label>
           <label>记忆整理 <select id="c-llm-memory" data-stage="memory"></select></label>
-          <div id="c-llm-info" class="small muted">Gemini 更强但用量有限，建议只在演示与人工评测的实例里选用；口语编辑、审核与配音导演始终用千问。</div>
+          <div id="c-llm-info" class="small muted">口语编辑、审核和配音导演均使用千问。</div>
         </div>
         <label data-advanced id="c-intro-row">初始信息（可选，会作为一条置顶记忆）
           <textarea id="c-intro" maxlength="120" placeholder="例如：叫我阿宁，计算机专业大二"></textarea>

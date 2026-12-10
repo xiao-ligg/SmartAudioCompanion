@@ -5,7 +5,7 @@ from __future__ import annotations
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any, Iterator, Optional
 
 import httpx
 import numpy as np
@@ -90,12 +90,44 @@ class EngineAdapter:
     """所有适配器的基类。子类实现 caps 与 synthesize_segment。"""
 
     caps = EngineCaps()
+    inline_speed_tolerance = 0.0
 
     def __init__(self, engine_id: str, options: dict, url: Optional[str], http: httpx.Client, settings=None):
         self.engine_id, self.options, self.url, self.http, self.settings = engine_id, options or {}, url, http, settings
 
     def synthesize_segment(self, seg: SpeechSegment, voice: VoiceRef, binding: TTSBinding) -> SegmentAudio:
         raise NotImplementedError
+
+    def delivery_key(self, seg: SpeechSegment, binding: TTSBinding):
+        """一次请求只有一个全局控制值；比较实际送给该引擎的表达参数。"""
+        if self.caps.style in ("instruct", "prefix"):
+            return zh_style(seg, binding.base_style)
+        return seg.emotion
+
+    def can_continue(self, previous: SpeechSegment, following: SpeechSegment, binding: TTSBinding) -> bool:
+        return (self.delivery_key(previous, binding) == self.delivery_key(following, binding)
+                and not (following.nonverbal and following.nonverbal in self.caps.nonverbal)
+                and not (following.emphasis and self.caps.emphasis))
+
+    def groups(self, segments: list[SpeechSegment], binding: TTSBinding, *, manual: bool) -> Iterator[list[SpeechSegment]]:
+        group: list[SpeechSegment] = []
+        for seg in segments:
+            if group:
+                prev = group[-1]
+                # 手动停顿精确兑现；自动脚本的短句间歇可由原标点自然承担。
+                keep_pause = prev.needs_timed_pause(manual=manual)
+                speed_change = round(abs(group[0].speed - seg.speed), 4)
+                if (keep_pause or speed_change > (0 if manual else self.inline_speed_tolerance) or
+                        not self.can_continue(prev, seg, binding)):
+                    yield group
+                    group = []
+            group.append(seg)
+        if group:
+            yield group
+
+    def synthesize_group(self, group: list[SpeechSegment], voice: VoiceRef, binding: TTSBinding) -> SegmentAudio:
+        combined = group[0].model_copy(update={"text": "".join(s.text for s in group)})
+        return self.synthesize_segment(combined, voice, binding)
 
     def _post_json(self, path: str, payload: dict, timeout: float) -> tuple[np.ndarray, int, int]:
         t0 = time.perf_counter()

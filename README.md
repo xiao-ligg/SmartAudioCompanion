@@ -6,7 +6,7 @@
 
 | 组件 | 选型 |
 |---|---|
-| LLM（感知、规划、生成、配音导演） | 千问：回复生成用 `qwen-plus`；感知与策略规划、配音导演用 `qwen-flash`（DashScope OpenAI 兼容接口） |
+| LLM（感知、规划、生成、配音导演） | 千问：回复生成用 `qwen4-max`；感知与策略规划、配音导演用 `qwen3.8-flash`（DashScope OpenAI 兼容接口） |
 | ASR | 千问 `qwen3-asr-flash`（顺带返回 7 类情绪标签） |
 | TTS | **本地多引擎，创建角色实例时选择**：Qwen3-TTS 1.7B、IndexTTS-2.5、VoxCPM2、Fish Audio S2 Pro（Q6 量化）；千问云端 `qwen3-tts-flash` 也可选用。中间有一层**配音导演**（见 [docs/tts.md](docs/tts.md)） |
 | 语音情绪识别 | 本地 emotion2vec+（部署机在 CPU 上跑 large，开发机用 base 或关闭） |

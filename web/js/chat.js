@@ -338,7 +338,7 @@ function guardSection(v) {
   if (!g) return "";
   const inp = g.input;
   const issues = g.output_issues || [];
-  const h = [`<section><h4>防护 <span class="kv">${esc(GUARD_ACTION_ZH[g.action] || g.action)}${g.attempts > 1 ? ` · 生成 ${g.attempts} 次` : ""}</span></h4>`];
+  const h = [`<section><h4>防护 <span class="kv">${esc(GUARD_ACTION_ZH[g.action] || g.action)}${g.attempts > 1 ? ` · 已检查 ${g.attempts} 稿` : ""}</span></h4>`];
   if (inp.level === "safe" && !inp.categories.length) {
     h.push(`<div class="small muted">输入：正常${inp.sources.length ? `（${esc(inp.sources.join("、"))}）` : ""}</div>`);
   } else {
@@ -352,9 +352,9 @@ function guardSection(v) {
   if (scope) h.push(`<div class="small">角色任务判断：${scope}</div>`);
   if (g.task_scope === "decline") h.push(`<div class="small muted">判断有误时，可在上方更正意图后重新回应。</div>`);
   if (issues.length) {
-    const sevZh = { fixed: "已自动修正", notice: "未完成审核", rewrite: "需重写", fallback: "需兜底" };
+    const sevZh = { fixed: "已自动修正", notice: "表达提醒", rewrite: "需重写", fallback: "需兜底" };
     h.push(`<ul class="small">${issues.map((i) => `<li class="${i.severity === "fixed" || i.severity === "notice" ? "muted" : ""}">${esc(i.detail)}
-      <span class="kv">${sevZh[i.severity] || esc(i.severity)}</span></li>`).join("")}</ul>`);
+      <span class="kv">${i.kind === "scope_unavailable" && i.severity === "notice" ? "未完成审核" : sevZh[i.severity] || esc(i.severity)}</span></li>`).join("")}</ul>`);
   } else {
     h.push(`<div class="small muted">输出：适合朗读，没有发现出戏或泄露。</div>`);
   }
@@ -434,7 +434,7 @@ function renderPanel() {
   if (rows.length && usesGemini(state.instance.llm)) {
     h.push(`<div class="small muted">本轮模型：${rows.map((r) => `${esc(r.stage)} ${esc(r.model)}`).join(" · ")}</div>`);
     for (const r of rows.filter((x) => x.fellBack)) {
-      h.push(`<div class="warn-box small">本轮 Gemini 不可用，${esc(r.stage)}改用了千问。人工评测时可剔除这一轮。</div>`);
+      h.push(`<div class="warn-box small">本轮 Gemini 不可用，${esc(r.stage)}改用了千问。</div>`);
     }
   }
   if (plan) {
@@ -536,6 +536,7 @@ function scriptSection(v) {
     </div>`).join("");
   const r = v.render;
   const renderInfo = r ? `<div class="kv">已合成：${r.duration_s}s · 推理 ${r.infer_ms}ms · RTF ${r.rtf}
+      ${r.segments?.length ? ` · ${sc.segments.length} 个导演段，${r.segments.length} 次合成` : ""}
       ${r.dropped?.length ? `<br>该引擎不支持（已忽略）：${esc(r.dropped.join("、"))}` : ""}</div>` : "";
   const caps = state.engines.find((e) => e.id === inst.tts.engine)?.caps;
   return `<section>${head}

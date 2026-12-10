@@ -95,18 +95,22 @@ class Qwen3GuardModel:
                     from ..speech.ser_emotion2vec import resolve_device
 
                     device = resolve_device(self.device)
+                    dtype = torch.float32
+                    if device.startswith("cuda"):
+                        major, _ = torch.cuda.get_device_capability(torch.device(device))
+                        dtype = torch.bfloat16 if major >= 8 else torch.float16
                     self._tok = AutoTokenizer.from_pretrained(path)
                     if self.quant in ("4bit", "8bit"):
                         from transformers import BitsAndBytesConfig
 
                         qcfg = (BitsAndBytesConfig(load_in_4bit=True, bnb_4bit_quant_type="nf4",
-                                                   bnb_4bit_compute_dtype=torch.bfloat16)
+                                                   bnb_4bit_compute_dtype=dtype)
                                 if self.quant == "4bit" else BitsAndBytesConfig(load_in_8bit=True))
                         self._model = AutoModelForCausalLM.from_pretrained(
                             path, quantization_config=qcfg, device_map=device).eval()
                     else:
                         self._model = AutoModelForCausalLM.from_pretrained(
-                            path, torch_dtype=torch.bfloat16 if device.startswith("cuda") else torch.float32
+                            path, torch_dtype=dtype
                         ).to(device).eval()
         return self._tok, self._model
 

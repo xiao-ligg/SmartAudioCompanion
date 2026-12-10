@@ -4,7 +4,7 @@
 
 在仓库目录运行 `.\.venv\Scripts\python.exe -m eqrole.server --host 127.0.0.1 --port 8000`，打开 `http://127.0.0.1:8000`。首页高级模式的“模型与规则”可设置输入规则、附加审核模型和声音情绪识别，也可以查看、加载和释放本地 TTS。网页设置保存在 `runtime/model-controls.json`，下次启动时优先于 `.env` 读取；这时“模型与规则”里会提示设置来自界面，并提供“恢复为 .env 设置”（删除该文件），启动日志也会列出被覆盖的项。
 
-千问调用的超时：生成、口语编辑、范围审核用 `DIALOGUE_TIMEOUT_S`（默认 15 秒）；感知与策略规划输出最长、没有备用模型，单独用 `PLANNING_TIMEOUT_S`（默认 30 秒）。把 `ANALYZE_MODEL` 换成 qwen-plus 时，单次分析可能要 9–16 秒。
+千问调用的超时：生成、口语编辑、范围审核用 `DIALOGUE_TIMEOUT_S`（默认 15 秒）；感知与策略规划输出最长、没有备用模型，单独用 `PLANNING_TIMEOUT_S`（默认 30 秒）。
 
 本机的模型权重和独立推理环境位于 `runtime/deploy/`。`.env` 的 `TTS_ENGINES_FILE` 指向其中的 `tts_engines.yaml`，`VOICE_LIBRARY_FILE` 指向 `voices/library.yaml`。emotion2vec+ large 使用 CPU，Qwen3Guard-Gen-4B 使用 CUDA 和 4 位量化。Qwen3-TTS 的预设音色、克隆及 VoiceDesign 分别加载；IndexTTS-2.5 和 VoxCPM2 各有独立 Python 环境，Fish S2 Pro Q6 通过 s2.cpp 的 Vulkan 后端运行。使用时最多常驻一个本地 TTS，空闲五分钟后自动释放。
 
@@ -77,7 +77,7 @@ EMBED_PROVIDER=dashscope           # 记忆检索用 text-embedding-v4；没有 
 | `GUARD_PROVIDER` | rules | `rules` 只用规则；`llm` 再加千问分类（与分析并行，不增加延迟）；`qwen3guard` 再加本地 Qwen3Guard，同时审核回复 |
 | `GUARD_MODEL` / `GUARD_DEVICE` | Qwen/Qwen3Guard-Gen-4B / auto | 优先从 ModelScope 下载，缓存位置同 `MODELSCOPE_CACHE`。上线前按模型卡核对输出格式（`Safety: …`、`Categories: …`） |
 | `DASHSCOPE_DATA_INSPECTION` | false | 开启百炼内容安全（需要先在控制台授权）。不开启也会处理 `data_inspection_failed` |
-| `MEMORY_MODEL` | qwen-plus | 记忆抽取、摘要、反思；可以换成更便宜的千问模型 |
+| `MEMORY_MODEL` | qwen4-max | 记忆抽取、摘要、反思；可以换成更便宜的千问模型 |
 | `MEMORY_ASYNC` | true | 记忆整理在后台线程执行 |
 | `EMBED_MODEL` / `EMBED_DIM` | text-embedding-v4 / 512 | 换模型或维度后，旧记忆的向量会自动重算 |
 | `RECENT_TURNS` / `HISTORY_TURNS` | 6 / 8 | 分层记忆的最近原文轮数 / 仅最近原文模式的历史轮数 |
@@ -139,3 +139,18 @@ EMBED_PROVIDER=dashscope           # 记忆检索用 text-embedding-v4；没有 
 3. 可选设置 `GEMINI_DAILY_CALLS` 作为每日调用上限。“模型与规则”和对话页的状态栏显示今天的调用次数。
 
 Gemini 超时、额度用完或输出不合格时，这一轮改用同一环节的千问模型，并在分析面板和导出脚本中注明“Gemini 不可用，改用千问”，人工评测时可以剔除这些轮次。每个版本实际使用的模型记录在 `variant.models` 中。
+
+## 双 V100 的 Linux 配置
+
+在项目根目录执行 `python scripts/configure_dual_gpu.py > data/tts_engines.local.yaml`。这个清单使用两种云端引擎和两个按需启动的本地 worker。
+
+| 模型 | 位置 | 部署约定 |
+|---|---|---|
+| emotion2vec+ large | GPU 0 | `SER_PROVIDER=emotion2vec`、`SER_DEVICE=cuda:0`，`SER_MODEL` 指向 large 权重目录 |
+| Qwen3Guard-Gen-0.6B | GPU 1 | `GUARD_PROVIDER=qwen3guard`、`GUARD_DEVICE=cuda:1`、`GUARD_QUANT=none`，`GUARD_MODEL` 指向 0.6B 权重目录 |
+| Fish Audio S2 Pro Q8_0 | GPU 0 | CUDA 版 `runtime/deploy/s2cpp/build/s2`，GGUF 和 tokenizer 放在 `runtime/deploy/models/s2-pro-gguf/` |
+| IndexTTS-2.5 | GPU 1 | 源码放在 `runtime/deploy/index-tts/`，Python 在 `runtime/deploy/index-env/`，权重和辅助模型在 `runtime/deploy/models/IndexTTS-2.5/` |
+| qwen3-tts-flash | 百炼 | `TTS_DEFAULT_ENGINE=qwen_cloud`，用于工程验证 |
+| qwen-audio-3.1-tts-plus | 百炼 | `qwen_cloud_plus`，使用独立的系统音色和导演指令；可用 `QWEN_AUDIO_TTS_BASE_URL` 指定工作空间的 `/api/v1` 地址 |
+
+主服务进程使用 `CUDA_DEVICE_ORDER=PCI_BUS_ID`，两张卡均应可见。将 `TTS_ENGINES_FILE` 指向生成的清单，`TTS_MAX_RESIDENT=2` 允许两个 worker 各占一张卡。Fish 需要支持计算能力 7.0 的 CUDA 构建，IndexTTS worker 关闭 BF16。迁移音色时同时复制 `data/voices/library.yaml` 及其引用的音频文件。

@@ -33,13 +33,6 @@ def split_sentences(text: str) -> list[str]:
     return merged
 
 
-def pause_for(sentence: str, last: bool) -> int:
-    if last:
-        return 0
-    tail = sentence.rstrip()[-1:] if sentence.strip() else ""
-    return {"？": 450, "?": 450, "！": 300, "!": 300}.get(tail, 350)
-
-
 def meta(plan: Optional[StrategyPlan], perception: Optional[Perception], card_id: str) -> dict:
     top = perception.top_intent() if perception else None
     strategies = [s for s in ([plan.primary, plan.secondary] if plan else []) if s]
@@ -57,16 +50,9 @@ def rule_script(say: str, *, plan: Optional[StrategyPlan], perception: Optional[
     emotion, intensity = STRATEGY_EMOTION.get(plan.primary if plan else "", ("warm", 0.25))
     style = (plan.voice_style.instruction if plan and plan.voice_style.instruction else binding.base_style) or ""
     speed = plan_speed(plan)
-    sentences = split_sentences(say)
-    segments = []
-    for i, sent in enumerate(sentences):
-        last = i == len(sentences) - 1
-        seg_style = style
-        if sent.rstrip().endswith(("？", "?")) and "询问" not in seg_style:
-            seg_style = f"{seg_style}，带一点询问感" if seg_style else "真诚，带一点询问感"
-        segments.append(SpeechSegment(text=sent, style=seg_style[:24], emotion=emotion, emotion_intensity=intensity,
-                                      speed=speed, pause_after_ms=pause_for(sent, last)))
-    return SpeechScript(director="rules", segments=segments or [SpeechSegment(text=say)],
+    # 规则导演只给出一种整体情绪。保留原标点，让引擎在一次推理中处理陈述、换气和问句。
+    segment = SpeechSegment(text=say, style=style[:24], emotion=emotion, emotion_intensity=intensity, speed=speed)
+    return SpeechScript(director="rules", segments=[segment],
                         **meta(plan, perception, card_id))
 
 

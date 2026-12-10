@@ -26,6 +26,13 @@ from .routes import router
 log = logging.getLogger("eqrole")
 
 
+class WebFiles(StaticFiles):
+    async def get_response(self, path, scope):
+        response = await super().get_response(path, scope)
+        response.headers["Cache-Control"] = "no-cache"
+        return response
+
+
 def build_pipeline(settings: Settings) -> Pipeline:
     return Pipeline(settings, Catalog(settings.data_path), Store(settings.db_path))
 
@@ -79,5 +86,6 @@ def create_app(pipeline: Optional[Pipeline] = None) -> FastAPI:
 
     app.include_router(router, prefix="/api")
     app.mount("/audio", StaticFiles(directory=pipeline.settings.audio_dir), name="audio")
-    app.mount("/", StaticFiles(directory=pipeline.settings.web_path, html=True), name="web")
+    app.mount("/js/v2", WebFiles(directory=pipeline.settings.web_path / "js"), name="web-js")
+    app.mount("/", WebFiles(directory=pipeline.settings.web_path, html=True), name="web")
     return app

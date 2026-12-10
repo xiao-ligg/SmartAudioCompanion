@@ -294,7 +294,7 @@ function fillModelControls() {
   $("#m-ser").checked = h.ser_provider === "emotion2vec";
   $("#m-rules").checked = h.input_rules;
   $("#m-guard").value = h.guard_provider;
-  $("#m-source").hidden = h.model_controls?.source !== "ui";  // 界面保存的设置会覆盖 .env
+  $("#m-source")?.toggleAttribute("hidden", h.model_controls?.source !== "ui");
 }
 
 function bindEvents() {
@@ -307,7 +307,7 @@ function bindEvents() {
     try { await refreshModelEngines(); } catch (e) { $("#m-message").textContent = e.message; }
   });
   $("#m-close").onclick = () => $("#model-dialog").close();
-  $("#m-reset").onclick = async () => {
+  $("#m-reset")?.addEventListener("click", async () => {
     $("#m-reset").disabled = true;
     $("#m-message").textContent = "正在恢复 .env 中的设置……";
     try {
@@ -317,7 +317,7 @@ function bindEvents() {
       $("#m-message").textContent = "已恢复为 .env 设置。";
     } catch (e) { $("#m-message").textContent = e.message; }
     finally { $("#m-reset").disabled = false; }
-  };
+  });
   $("#model-form").onsubmit = async (event) => {
     event.preventDefault();
     $("#m-save").disabled = true;

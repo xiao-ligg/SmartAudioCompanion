@@ -80,9 +80,9 @@ class ModelRouter:
         return client.chat(messages, model=name, temperature=temperature, max_tokens=max_tokens)
 
     def chat_json(self, messages: list[Message], *, model: Optional[str] = None,
-                  temperature: float = 0.3) -> dict:
+                  temperature: float = 0.3, response_format: Optional[dict] = None) -> dict:
         client, name = self._route(model)
-        return client.chat_json(messages, model=name, temperature=temperature)
+        return client.chat_json(messages, model=name, temperature=temperature, response_format=response_format)
 
     @cached_property
     def dialogue(self) -> "ModelRouter":

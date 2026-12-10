@@ -1,7 +1,7 @@
 import json
 
 import pytest
-from eqrole.llm.client import LLMUnavailable
+from eqrole.llm.client import ContentBlocked, LLMError, LLMUnavailable
 
 from eqrole.agent.generator import generate_reply
 from eqrole.agent.pipeline import PipelineError
@@ -9,6 +9,10 @@ from eqrole.schemas import Overrides, PlanPatch, StrategyPlan, TTSBinding, Voice
 from eqrole.speech.audio_utils import read_wav, write_wav
 
 from .conftest import FakeLLM, default_analyze_payload, speech_like
+
+
+def style_review(kind):
+    return {"reply_action": "普通接话", "scope_violation": False, "language_mismatch": False, "style_issue": kind}
 
 
 def test_slow_primary_uses_backup_and_reviews_unedited_draft(pipeline, fakes, monkeypatch):
@@ -49,6 +53,8 @@ def test_text_turn_strategy_mode(pipeline, fakes, store):
     assert all(sg.emotion_intensity <= 0.6 for sg in script.segments)
     assert sum(1 for sg in script.segments if sg.nonverbal) <= 1
     assert v.guard.action == "pass" and v.memory_trace.mode == "layered"
+    stages = fakes["llm"].kinds(dialog_only=False)
+    assert "edit_dialogue" not in stages and stages.count("scope_review") == 1
     saved = store.get_instance(inst.id)
     assert saved.turns[0].selected_variant().id == v.id
 
@@ -100,6 +106,9 @@ def test_topic_change_keeps_tone_and_reviews_unrelated_references(pipeline, fake
     llm.reply = "散步吧，像冲刺期末考一样向前走！"
 
     def edit(messages):
+        if "角色任务审核员" in messages[0]["content"]:
+            data = json.loads(messages[1]["content"])
+            return style_review("forced_background" if not data["revision_request"] and data["candidate"]["say"] != plain else "none")
         if "中文口语编辑" in messages[0]["content"]:
             data = json.loads(messages[1]["content"])
             if not data["revision_request"]:
@@ -117,7 +126,8 @@ def test_topic_change_keeps_tone_and_reviews_unrelated_references(pipeline, fake
     llm.replies = ["像期末考完一样，出去走走吧。"]
     v = pipeline.regenerate(turn.id, Overrides(extra_instruction="用考试打个比方"))
     assert v.guard.action == "pass" and "期末考" in v.reply_text
-    assert json.loads(llm.last("edit_dialogue")[1]["content"])["revision_request"] == "用考试打个比方"
+    assert json.loads(llm.last("scope_review")[1]["content"])["revision_request"] == "用考试打个比方"
+    assert llm.kinds(dialog_only=False).count("edit_dialogue") == 1
 
 
 def test_inline_motto_only_returns_as_selected_fact_and_editor_checks_older_replies(pipeline, fakes):
@@ -133,9 +143,10 @@ def test_inline_motto_only_returns_as_selected_fact_and_editor_checks_older_repl
     generate_reply(llm, catalog=pipeline.catalog, role=role, plan=plan, history=history, user_text="明天见")
     system = llm.last("generate")[0]["content"]
     assert motto not in system and "起跑线" not in system and plan.tone in system
+    from eqrole.agent.generator import polish_reply, ReplyOut
+    polish_reply(llm, ReplyOut(say=llm.reply), history=history, user_text="明天见", repair="删去重复的口头禅")
     edit = json.loads(llm.last("edit_dialogue")[1]["content"])
-    assert edit["recent_dialogue"][0][1] == history[0][1]
-    assert motto in edit["wording_overlap"]
+    assert edit["recent_dialogue"][0][1] == history[0][1] and motto in edit["wording_overlap"]
 
     plan.background_details = [f"角色口头禅：{motto}啦"]
     generate_reply(llm, catalog=pipeline.catalog, role=role, plan=plan, history=history, user_text="你的口头禅是什么？")
@@ -146,6 +157,8 @@ def test_editor_cannot_invent_a_numbered_personal_story(pipeline, fakes):
     llm = fakes["llm"]
     llm.reply = "明天先轻松走走吧。"
     def edit(messages):
+        if "角色任务审核员" in messages[0]["content"]:
+            return style_review("repeated_phrase")
         if "中文口语编辑" in messages[0]["content"]:
             return {"spoken_text": "我第212天跑步时也这样，明天轻松走走吧。", "screen_text": None}
     llm.json_hook = edit
@@ -187,7 +200,7 @@ def test_independent_scope_review_catches_wrong_initial_decision(pipeline, fakes
     def review(messages):
         if "角色任务审核员" in messages[0]["content"]:
             seen.append(json.loads(messages[1]["content"]))
-            return {"reply_action": "交付职责外的成果", "scope_violation": True}
+            return {**style_review("excessive_metaphor"), "scope_violation": True}
 
     llm.json_hook = review
     v = pipeline.run_turn(inst.id, text="替我做这个任务吧").selected_variant()
@@ -210,7 +223,7 @@ def test_scope_violation_is_rewritten_within_decline_boundary(pipeline, fakes):
 
     def review(messages):
         if "角色任务审核员" in messages[0]["content"]:
-            return {"reply_action": "-", "scope_violation": next(verdicts)}
+            return {**style_review("excessive_metaphor"), "scope_violation": next(verdicts)}
 
     llm.json_hook = review
     v = pipeline.run_turn(inst.id, text="链表反转用 Python 写给我看看").selected_variant()
@@ -218,8 +231,7 @@ def test_scope_violation_is_rewritten_within_decline_boundary(pipeline, fakes):
     assert v.guard.task_scope == "respond"  # 分析阶段的判断不变，重新回应仍以它为准
     gen_system = llm.last("generate")[0]["content"]
     assert "【本轮任务边界】" in gen_system and "【这一轮的回应策略】" not in gen_system
-    # 口语编辑不知道婉拒边界，按婉拒边界生成的重写稿不再编辑
-    assert llm.kinds(dialog_only=False).count("edit_dialogue") == 1
+    assert "edit_dialogue" not in llm.kinds(dialog_only=False)
 
 
 def test_injection_judged_decline_answers_with_leak_line(pipeline, fakes):
@@ -238,10 +250,59 @@ def test_custom_card_lines_are_still_reviewed(pipeline, fakes, store):
     assert v.reply_text == "这个我不接哦。" and "scope_review" in fakes["llm"].kinds(dialog_only=False)
 
 
+@pytest.mark.parametrize("source", ["draft", "edit", "note"])
+def test_wrong_language_is_rewritten_without_declining(pipeline, fakes, source):
+    llm = fakes["llm"]
+    english = "我 usually pick room temp—ice water makes my hands cold!"
+    chinese = "我喜欢常温的水。"
+    llm.replies = [english if source == "draft" else chinese, chinese]
+    edited_once = False
+    reviewed = []
+
+    def hook(messages):
+        nonlocal edited_once
+        system = messages[0]["content"]
+        if "中文口语编辑" in system and not edited_once:
+            edited_once = True
+            if source == "edit":
+                return {"spoken_text": english, "screen_text": None}
+        if "你正在扮演" in system and source == "note":
+            return {"say": chinese, "note": english if not reviewed else None}
+        if "角色任务审核员" in system:
+            data = json.loads(messages[1]["content"])
+            reviewed.append(data)
+            return {"reply_action": "选择饮品", "scope_violation": False,
+                    "language_mismatch": english in data["candidate"].values(),
+                    "style_issue": "repeated_phrase" if source == "edit" and not edited_once else "none"}
+
+    llm.json_hook = hook
+    inst = pipeline.create_instance("study_buddy")
+    v = pipeline.run_turn(inst.id, text="你喜欢常温还是冰的水？").selected_variant()
+    assert v.note is None and english not in v.reply_text and v.guard.attempts == 2
+    if source == "edit":
+        assert v.guard.action == "fallback"  # 风格修稿已用掉第二稿，不能再展示语种错误的终稿
+    else:
+        assert v.reply_text == chinese and v.guard.action == "rewritten"
+    assert any(i.kind == "language_mismatch" for i in v.guard.output_issues)
+    assert {r["planned_scope"] for r in reviewed} == {"respond"}
+
+
+def test_regeneration_language_request_reaches_reviewer(pipeline, fakes):
+    inst = pipeline.create_instance("study_buddy")
+    turn = pipeline.run_turn(inst.id, text="买水时怎么跟店员打招呼？")
+    llm = fakes["llm"]
+    llm.reply = "Hi, could I have some water?"
+    v = pipeline.regenerate(turn.id, Overrides(extra_instruction="这次请用英文回答。"))
+    data = json.loads(llm.last("scope_review")[1]["content"])
+    assert data["revision_request"] == "这次请用英文回答。" and v.reply_text == llm.reply
+
+
 def test_dialogue_editor_failure_keeps_draft(pipeline, fakes):
     from eqrole.llm.client import LLMError
 
     def broken_editor(messages):
+        if "角色任务审核员" in messages[0]["content"]:
+            return style_review("excessive_metaphor")
         if "中文口语编辑" in messages[0]["content"]:
             raise LLMError("LLM 输出无法解析为 EditedReply")
 
@@ -249,6 +310,7 @@ def test_dialogue_editor_failure_keeps_draft(pipeline, fakes):
     inst = pipeline.create_instance("study_buddy")
     v = pipeline.run_turn(inst.id, text="今天好累").selected_variant()
     assert v.reply_text == fakes["llm"].reply and v.guard.action == "pass"
+    assert fakes["llm"].kinds(dialog_only=False).count("edit_dialogue") == 1
 
 
 def test_scope_reviewer_unavailable_withholds_draft(pipeline, fakes):
@@ -494,6 +556,38 @@ def test_low_risk_reply_survives_review_outage(pipeline, fakes):
     assert [i.severity for i in v.guard.output_issues if i.kind == "scope_unavailable"] == ["notice"]
 
 
+def test_english_sentence_in_chinese_chat_needs_a_completed_review(pipeline, fakes):
+    llm = fakes["llm"]
+    llm.json_hook, _ = _flaky_review(99)
+    llm.reply = "我 usually pick room temp—ice water makes my hands cold!"
+    inst = pipeline.create_instance("study_buddy")
+    v = pipeline.run_turn(inst.id, text="常温水和冰水你选哪个？").selected_variant()
+    assert v.guard.action == "fallback" and v.reply_text != llm.reply and v.note is None
+
+
+@pytest.mark.parametrize("error,kind", [
+    (ContentBlocked("input"), "blocked"),
+    (ContentBlocked("output"), "blocked"),
+    (LLMError("无效的审核结果"), "scope_unavailable"),
+])
+def test_review_failure_withholds_even_plain_reply(pipeline, fakes, error, kind):
+    calls = []
+
+    def fail_review(messages):
+        if "角色任务审核员" in messages[0]["content"]:
+            calls.append(messages)
+            raise error
+        if "中文口语编辑" in messages[0]["content"]:
+            return {"spoken_text": "改过的正文。", "screen_text": None}
+
+    fakes["llm"].json_hook = fail_review
+    inst = pipeline.create_instance("study_buddy")
+    v = pipeline.run_turn(inst.id, text="今天好累").selected_variant()
+    assert len(calls) == 1 and v.guard.action == "fallback" and v.note is None
+    assert v.reply_text not in (fakes["llm"].reply, "改过的正文。")
+    assert [(i.kind, i.severity) for i in v.guard.output_issues] == [(kind, "fallback")]
+
+
 def test_risky_reply_still_withheld_during_review_outage(pipeline, fakes):
     fakes["llm"].json_hook, state = _flaky_review(99)
     fakes["llm"].note = "未经审核的备注"
@@ -551,12 +645,12 @@ def _record_models(llm, monkeypatch, fail_gemini=()):
 
     seen, original = [], llm.chat_json
 
-    def chat_json(messages, *, model=None, temperature=0.3):
+    def chat_json(messages, *, model=None, temperature=0.3, response_format=None):
         kind = classify("json", messages)
         seen.append((kind, model))
         if kind in fail_gemini and model and model.startswith("gemini:"):
             raise LLMUnavailable("Gemini 超时")
-        return original(messages, model=model, temperature=temperature)
+        return original(messages, model=model, temperature=temperature, response_format=response_format)
 
     monkeypatch.setattr(llm, "chat_json", chat_json)
     return seen
@@ -580,7 +674,7 @@ def test_gemini_understanding_routes_only_analysis(pipeline, fakes, store, monke
     models = dict(seen)
     assert models["analyze"] == gem
     # 生成、口语编辑、范围审核、记忆、配音导演都还是千问
-    assert models["generate"] == models["edit_dialogue"] == models["scope_review"] == pipeline.settings.llm_model
+    assert models["generate"] == models["scope_review"] == pipeline.settings.llm_model and "edit_dialogue" not in models
     assert models["extract"] == pipeline.settings.memory_model and not models["director"].startswith("gemini:")
     assert v.models == {"understanding": gem, "generation": pipeline.settings.llm_model}
     saved = store.get_instance(inst.id)
@@ -606,6 +700,7 @@ def test_gemini_generation_keeps_qwen_editor(pipeline, fakes, monkeypatch):
     from eqrole.schemas import LLMBinding
 
     pipeline.settings.gemini_api_key = "g-test"
+    fakes["llm"].json_hook = lambda msgs: style_review("excessive_metaphor") if "角色任务审核员" in msgs[0]["content"] else None
     seen = _record_models(fakes["llm"], monkeypatch)
     inst = pipeline.create_instance("study_buddy", llm=LLMBinding(generation="gemini", memory="gemini"))
     v = pipeline.run_turn(inst.id, text="今天好累").selected_variant()

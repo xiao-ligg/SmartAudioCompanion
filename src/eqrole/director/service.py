@@ -34,7 +34,7 @@ class VoiceDirector:
                 script = llm_script(self._llm_getter(), say=say, plan=plan, perception=perception, card=card,
                                     binding=binding, catalog=self.catalog, prev=prev,
                                     model=self.settings.director_model)
-                return validate_script(script, say, strategy=strategy)
+                return validate_script(script, say, strategy=strategy, automatic=True)
             except ScriptInvalid as e:
                 fallback_note = f"LLM 导演的结果未通过校验（{e}），改用规则导演"
             except Exception as e:  # noqa: BLE001 - 导演失败不影响合成

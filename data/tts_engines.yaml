@@ -111,7 +111,7 @@ engines:
     adapter: qwen_cloud
     worker: null
     license: 阿里云百炼（按量计费）
-    description: qwen3-tts-flash，预设音色 + instructions；不需要 GPU，开发机上也能用。
+    description: 千问云端预设音色，按文本连读；使用 Instruct 型号时支持整体风格指令。
     options: {instructions: true}
     voices:
       presets:
@@ -128,6 +128,17 @@ engines:
         - {id: Sunny, name: Sunny · 四川女声}
         - {id: Chelsie, name: Chelsie · 二次元女声}
     user_voice: Ethan
+  qwen_cloud_plus:
+    name: 千问 Qwen-Audio 3.1 TTS Plus
+    adapter: qwen_cloud
+    description: 高表现力候选，使用导演指令控制表达。
+    license: 阿里云百炼（按量计费）
+    options: {model: qwen-audio-3.1-tts-plus, instructions: true}
+    voices:
+      presets:
+        - {id: longanlingxin_v3.1, name: 灵心}
+        - {id: longanhuan_v3.1, name: 安欢}
+    user_voice: longanhuan_v3.1
   fake:
     name: 测试引擎（假音频）
     adapter: generic

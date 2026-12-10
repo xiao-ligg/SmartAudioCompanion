@@ -5,15 +5,15 @@
 ```
 say（通过输出防护的角色台词）+ 策略规划 + 感知 + 实例的 TTS 绑定
    │
-   ▼ 配音导演 director/：llm（千问结构化输出，DIRECTOR_MODEL）| rules（查表 + 按标点分段）| plain（整句配音）
+   ▼ 配音导演 director/：llm（默认连续朗读，明确转折时分段）| rules（同一策略连读）| plain（整段朗读）
 SpeechScript（统一中间表示，与引擎无关；每个回复版本存一份）
    │  确定性校验 director/validate.py：文字不能改；强度 ≤ 0.6；语速 0.85–1.15；停顿有上限；
    │  非语言声音只用白名单、每条最多 1 个；风格描述过滤（哭腔、尖叫、模仿真人等）
    ▼ 引擎适配器 speech/engines/adapters.py：按引擎能力映射
 本地 TTS worker（各自独立的 Python 环境 / 进程；启停管理器按需启动，最多常驻 TTS_MAX_RESIDENT 个）
    │
-   ▼ 后处理 speech/postprocess.py：去首尾静音 → 多相滤波重采样 → RMS 响度归一 → WSOLA 变速（引擎不支持原生语速时）
-     → 淡入淡出 → 插入段后停顿 → 拼接 → 音量 → 峰值限制
+   ▼ 后处理 speech/postprocess.py：每次合成的音频去首尾静音、重采样、按需变速和淡入淡出
+     → 插入保留的停顿 → 拼接 → 整条回复统一调整响度和峰值
 WAV（统一 24kHz）+ RenderInfo（引擎、各段时长、推理耗时、RTF、被忽略的功能）
 ```
 
@@ -54,7 +54,9 @@ WAV（统一 24kHz）+ RenderInfo（引擎、各段时长、推理耗时、RTF�
 | `indextts25` | IndexTTS-2.5 | 音色库参考音频克隆 | 8 维 `emo_vector`，按强度缩放（happy、angry、sad、afraid、disgusted、melancholic、surprised、calm） | **原生** `duration_factor = 1/语速` | 不支持 | bilibili 模型许可（商用需授权） |
 | `voxcpm2` | VoxCPM2 | 音色库参考音频克隆 | 文本前加 `(风格，语气，强度)` 描述，使用 reference 模式 | 后处理 | 不支持 | Apache-2.0 |
 | `fish_s2` | Fish Audio S2 Pro（Q6 GGUF） | 音色库参考音频克隆 | 行内英文语气标签，如 `[soft caring tone]`，用固定映射表生成 | 后处理 | `[chuckle]` `[sigh]` `[inhale]` `[short pause]`；强调词用 `[emphasis]` | Fish 研究许可（**仅限非商用**） |
-| `qwen_cloud` | 千问云端 qwen3-tts-flash | 预设（Cherry 等） | `instructions`（接口接受，效果请人耳确认） | 后处理 | 不支持 | 百炼按量计费 |
+| `qwen_cloud` | 千问云端 qwen3-tts-flash | 预设（Cherry 等） | 普通 Flash 按文本表达；配置 Instruct 型号可传整体风格指令 | 后处理 | 不支持 | 百炼按量计费 |
+
+导演段标记台词的表达变化。渲染器按适配器的实际控制参数决定合成次数。Fish S2 Pro 可以把温和的转折、强调和非语言声音放在同一请求的对应词句前；强烈的情绪反差仍会分开。CustomVoice 和 VoxCPM2 比较整段风格指令，IndexTTS 比较情感向量，克隆和无指令模型按情绪与节奏划分。自动导演给出的短间歇交给标点，400 毫秒及以上保留为明确留白。手动指定的正停顿和语速变化均保留。合成信息中的每一段对应一次实际请求。
 | `fake` | 测试用假音频 | — | — | — | — | — |
 
 说明：
