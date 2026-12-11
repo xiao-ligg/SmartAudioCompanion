@@ -149,11 +149,13 @@ def test_v4_database_gains_model_columns(store, catalog, tmp_path):
     with sqlite3.connect(store.db_path) as conn:  # 退回 v4 结构
         conn.execute("ALTER TABLE instances DROP COLUMN llm")
         conn.execute("ALTER TABLE variants DROP COLUMN models")
+        conn.execute("ALTER TABLE variants DROP COLUMN parts")
+        conn.execute("ALTER TABLE variants DROP COLUMN audio_parts")
         conn.execute("PRAGMA user_version = 4")
     reopened = Store(store.db_path)
     got = reopened.get_instance(inst.id)
     assert got.llm == LLMBinding() and got.turns[0].variants[0].models == {}
-    assert sqlite3.connect(store.db_path).execute("PRAGMA user_version").fetchone()[0] == SCHEMA_VERSION == 5
+    assert sqlite3.connect(store.db_path).execute("PRAGMA user_version").fetchone()[0] == SCHEMA_VERSION == 6
     gem = reopened.create_instance(Instance(id=new_id("i"), card_id="study_buddy", card=inst.card, label="g",
                                             tts=inst.tts, llm=LLMBinding(understanding="gemini")))
     assert reopened.get_instance(gem.id).llm.understanding == "gemini"

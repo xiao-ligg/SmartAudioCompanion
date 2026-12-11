@@ -87,11 +87,15 @@ def instance_to_markdown(inst: Instance, catalog: Catalog, *, annotate: bool = T
             for n in notes:
                 lines.append(f"> {n}")
         if v:
-            lines.append(f"**{role.name}**：{v.reply_text}")
+            bubbles = v.bubbles()
+            if len(bubbles) == 1:
+                lines.append(f"**{role.name}**：{bubbles[0].say}")
+            else:  # 多条消息：每条一行
+                lines += [f"**{role.name}**（{i + 1}/{len(bubbles)}）：{b.say}" for i, b in enumerate(bubbles)]
             if v.note:
                 lines.append(f"> 屏幕卡片（不朗读）：{v.note}")
             if annotate and v.speech_script:
-                segs = "；".join(f"「{sg.text}」{sg.style or sg.emotion}（强度 {sg.emotion_intensity:.1f}，语速 {sg.speed:.2f}"
+                segs = "；".join(f"{f'[{sg.part + 1}]' if len(bubbles) > 1 else ''}「{sg.text}」{sg.style or sg.emotion}（强度 {sg.emotion_intensity:.1f}，语速 {sg.speed:.2f}"
                                  f"{f'，停顿 {sg.pause_after_ms}ms' if sg.pause_after_ms else ''}"
                                  f"{f'，{sg.nonverbal}' if sg.nonverbal else ''}）" for sg in v.speech_script.segments)
                 lines.append(f"> 配音（{v.speech_script.director}）：{segs}")

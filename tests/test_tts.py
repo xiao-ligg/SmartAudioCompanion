@@ -47,8 +47,9 @@ def test_cloud_speech_protocol(pipeline, engine, model, voice, path):
         if engine == "qwen_cloud_plus":
             assert req.url.host == "workspace.example"
             assert inp["instruction"] and inp["format"] == "wav" and inp["sample_rate"] == 24000
-        else:
-            assert set(inp) == {"text", "voice"}
+            assert inp["rate"] == 1.0  # 原生变速
+        else:  # qwen3-tts-flash 没有风格控制，只按文字设置语种
+            assert set(inp) == {"text", "voice", "language_type"} and inp["language_type"] == "Chinese"
         return httpx.Response(200, json={"output": {"audio": {"url": "https://media.example/speech.wav"}}})
 
     binding = TTSBinding(engine=engine, voice_id=voice, base_style="温柔")
@@ -99,12 +100,12 @@ def test_validate_safety_caps():
     assert s.emotion_intensity == 0.3 and s.speed == 1.0 and s.nonverbal is None
 
 
-def test_llm_director_falls_back_when_text_changed(pipeline, fakes):
-    fakes["llm"].director_hook = lambda say: {"segments": [{"text": say + "（加了一句）"}]}
+def test_llm_director_falls_back_on_invalid_output(pipeline, fakes):
+    fakes["llm"].director_hook = lambda listing: {"groups": []}
     inst = pipeline.create_instance("study_buddy")
     turn = pipeline.run_turn(inst.id, text="考砸了")
     script = pipeline.store.get_variant(turn.variants[0].id).speech_script
-    assert script.director == "rules" and any("未通过校验" in n for n in script.notes)
+    assert script.director == "rules" and any("改用规则导演" in n for n in script.notes)
 
 
 def test_llm_director_falls_back_on_llm_error(pipeline, fakes):

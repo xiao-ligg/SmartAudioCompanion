@@ -18,12 +18,12 @@ from typing import Any, Iterator, Optional
 
 import numpy as np
 
-from .schemas import (GuardReport, Instance, LLMBinding, MemoryItem, MemoryTrace, Overrides, Perception, RenderInfo,
-                      RoleCard, Scenario, SpeechScript, StrategyPlan, Summary, TTSBinding, Turn, Variant, VoiceEvidence,
-                      now_iso)
+from .schemas import (GuardReport, Instance, LLMBinding, MemoryItem, MemoryTrace, Overrides, PartAudio, Perception,
+                      RenderInfo, ReplyPart, RoleCard, Scenario, SpeechScript, StrategyPlan, Summary, TTSBinding, Turn,
+                      Variant, VoiceEvidence, now_iso)
 
 log = logging.getLogger(__name__)
-SCHEMA_VERSION = 5
+SCHEMA_VERSION = 6
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS custom_roles (
@@ -46,7 +46,7 @@ CREATE TABLE IF NOT EXISTS variants (
     id TEXT PRIMARY KEY, turn_id TEXT NOT NULL REFERENCES turns(id) ON DELETE CASCADE,
     plan TEXT, reply_text TEXT NOT NULL, note TEXT, audio_path TEXT, speech_script TEXT,
     render TEXT, overrides TEXT, latency TEXT, memory_trace TEXT, guard TEXT, created_at TEXT NOT NULL,
-    models TEXT
+    models TEXT, parts TEXT, audio_parts TEXT
 );
 CREATE TABLE IF NOT EXISTS memories (
     id TEXT PRIMARY KEY, instance_id TEXT NOT NULL REFERENCES instances(id) ON DELETE CASCADE,
@@ -95,6 +95,12 @@ def _dump(model) -> Optional[str]:
 
 def _load(cls, raw: Optional[str]):
     return cls.model_validate_json(raw) if raw else None
+
+
+def _dump_parts_audio(items: list) -> Optional[str]:
+    if not items:
+        return None
+    return json.dumps([a.model_dump() if a else None for a in items], ensure_ascii=False)
 
 
 def _vec_to_blob(v: Optional[np.ndarray]) -> Optional[bytes]:
@@ -147,6 +153,15 @@ class Store:
                     if column not in {r[1] for r in conn.execute(f"PRAGMA table_info({table})")}:
                         conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} TEXT")
                 conn.execute("PRAGMA user_version = 5")
+            version = 5
+        if version == 5:
+            # v6：多条回复（每条一个对话框）及每条单独合成的音频。同样只加可空列。
+            with closing(sqlite3.connect(self.db_path, timeout=30)) as conn, conn:
+                conn.execute("BEGIN IMMEDIATE")
+                for column in ("parts", "audio_parts"):
+                    if column not in {r[1] for r in conn.execute("PRAGMA table_info(variants)")}:
+                        conn.execute(f"ALTER TABLE variants ADD COLUMN {column} TEXT")
+                conn.execute("PRAGMA user_version = 6")
             return
         if has_tables and version < 3:
             backup = self.db_path.with_name(f"{self.db_path.name}.bak-v{version or 2}-{int(time.time())}")
@@ -270,6 +285,9 @@ class Store:
                 "SELECT user_audio FROM turns WHERE instance_id = ? AND user_audio IS NOT NULL "
                 "UNION ALL SELECT v.audio_path FROM variants v JOIN turns t ON v.turn_id = t.id "
                 "WHERE t.instance_id = ? AND v.audio_path IS NOT NULL", (instance_id, instance_id)).fetchall()]
+            for (raw,) in c.execute("SELECT v.audio_parts FROM variants v JOIN turns t ON v.turn_id = t.id "
+                                    "WHERE t.instance_id = ? AND v.audio_parts IS NOT NULL", (instance_id,)):
+                files += [a["audio_path"] for a in json.loads(raw) if a and a.get("audio_path")]
             c.execute("DELETE FROM instances WHERE id = ?", (instance_id,))
         return files
 
@@ -315,7 +333,10 @@ class Store:
                        overrides=_load(Overrides, r["overrides"]),
                        latency_ms=json.loads(r["latency"] or "{}"),
                        memory_trace=_load(MemoryTrace, r["memory_trace"]), guard=_load(GuardReport, r["guard"]),
-                       created_at=r["created_at"], models=json.loads(r["models"] or "{}"))
+                       created_at=r["created_at"], models=json.loads(r["models"] or "{}"),
+                       parts=[ReplyPart.model_validate(p) for p in json.loads(r["parts"])] if r["parts"] else None,
+                       audio_parts=[PartAudio.model_validate(a) if a else None
+                                    for a in json.loads(r["audio_parts"] or "[]")])
 
     def _variants_for(self, c: sqlite3.Connection, turn_ids: list[str]) -> dict[str, list[Variant]]:
         if not turn_ids:
@@ -330,10 +351,12 @@ class Store:
 
     def add_variant(self, v: Variant) -> Variant:
         with self._conn() as c:
-            c.execute("INSERT INTO variants VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            c.execute("INSERT INTO variants VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                       (v.id, v.turn_id, _dump(v.plan), v.reply_text, v.note, v.audio_path,
                        _dump(v.speech_script), _dump(v.render), _dump(v.overrides), json.dumps(v.latency_ms),
-                       _dump(v.memory_trace), _dump(v.guard), v.created_at, json.dumps(v.models)))
+                       _dump(v.memory_trace), _dump(v.guard), v.created_at, json.dumps(v.models),
+                       json.dumps([p.model_dump() for p in v.parts], ensure_ascii=False) if v.parts else None,
+                       _dump_parts_audio(v.audio_parts)))
         return v
 
     def get_variant(self, variant_id: str) -> Variant:
@@ -352,6 +375,21 @@ class Store:
         with self._conn() as c:
             c.execute("UPDATE variants SET audio_path = ?, speech_script = ?, render = ?, latency = ? WHERE id = ?",
                       (audio_path, _dump(script), _dump(render), json.dumps(latency_ms), variant_id))
+
+    def update_variant_part_audio(self, variant_id: str, index: int, audio: PartAudio, script: SpeechScript,
+                                  n_parts: int, *, reset: bool = False) -> list[Optional[PartAudio]]:
+        """写入第 index 条消息的音频。reset=True（脚本被用户改过）时清掉其他各条的旧音频。"""
+        with self._conn() as c:
+            r = c.execute("SELECT audio_parts FROM variants WHERE id = ?", (variant_id,)).fetchone()
+            if r is None:
+                raise NotFound(f"版本不存在：{variant_id}")
+            current = [] if reset else [PartAudio.model_validate(a) if a else None
+                                        for a in json.loads(r["audio_parts"] or "[]")]
+            current = (current + [None] * n_parts)[:max(n_parts, index + 1)]
+            current[index] = audio
+            c.execute("UPDATE variants SET audio_parts = ?, speech_script = ? WHERE id = ?",
+                      (_dump_parts_audio(current), _dump(script), variant_id))
+        return current
 
     # ------------------------------------------------------------ memories
     @staticmethod

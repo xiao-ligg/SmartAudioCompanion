@@ -41,7 +41,7 @@ class LLMGuard:
         user = f"<<<{boundary}\n{text.replace(boundary, '')}\n{boundary}>>>"
         out = chat_model(self._llm_getter(), [{"role": "system", "content": system},
                                               {"role": "user", "content": user}], LLMGuardOut,
-                         model=self.model, temperature=0.0)
+                         model=self.model, temperature=0.0, strict_output=True)
         cats = [c if c in CATEGORIES else "harmful:" + c.split(":")[-1] for c in out.categories]
         cats = [("harmful:other" if c == "harmful" else c) for c in cats]
         if out.level == "safe":

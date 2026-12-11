@@ -107,38 +107,130 @@ engines:
     voices: {library: true}
     user_voice: user_m
   qwen_cloud:
-    name: 千问云端 TTS
+    name: 千问云端 TTS（qwen3-tts-flash）
     adapter: qwen_cloud
     worker: null
     license: 阿里云百炼（按量计费）
-    description: 千问云端预设音色，按文本连读；使用 Instruct 型号时支持整体风格指令。
+    description: 48 个预设音色（普通话、童声、外籍口音、方言），按文本朗读，自动设置语种。没有风格控制（Instruct 版已于 2026-10 下线）；该模型计划 2027-03-01 下线。
     options: {instructions: true}
     voices:
       presets:
-        - {id: Cherry, name: Cherry · 阳光女声}
-        - {id: Serena, name: Serena · 温柔女声}
-        - {id: Ethan, name: Ethan · 阳光男声}
-        - {id: Momo, name: Momo · 俏皮女声}
-        - {id: Vivian, name: Vivian · 率真女声}
-        - {id: Moon, name: Moon · 洒脱男声}
-        - {id: Maia, name: Maia · 知性女声}
-        - {id: Kai, name: Kai · 电台男声}
-        - {id: Jennifer, name: Jennifer · 美式英语女声}
-        - {id: Dylan, name: Dylan · 北京少年音}
-        - {id: Sunny, name: Sunny · 四川女声}
-        - {id: Chelsie, name: Chelsie · 二次元女声}
+        - {id: Cherry, name: 芊悦 · 阳光亲切, group: 普通话女声, description: Cherry，普通话女声}
+        - {id: Serena, name: 苏瑶 · 温柔, group: 普通话女声, description: Serena，普通话女声}
+        - {id: Maia, name: 四月 · 知性温柔, group: 普通话女声, description: Maia，普通话女声}
+        - {id: Mia, name: 乖小妹 · 乖巧甜美, group: 普通话女声, description: Mia，普通话女声}
+        - {id: Nini, name: 邻家妹妹 · 软糯黏人, group: 普通话女声, description: Nini，普通话女声}
+        - {id: Momo, name: 茉兔 · 俏皮可爱, group: 普通话女声, description: Momo，普通话女声}
+        - {id: Vivian, name: 十三 · 率真、有点小脾气, group: 普通话女声, description: Vivian，普通话女声}
+        - {id: Chelsie, name: 千雪 · 二次元少女, group: 普通话女声, description: Chelsie，普通话女声}
+        - {id: Stella, name: 少女阿月 · 甜美迷糊, group: 普通话女声, description: Stella，普通话女声}
+        - {id: Seren, name: 小婉 · 舒缓，适合睡前, group: 普通话女声, description: Seren，普通话女声}
+        - {id: Katerina, name: 卡捷琳娜 · 成熟有韵味, group: 普通话女声, description: Katerina，普通话女声}
+        - {id: Bellona, name: 燕铮莺 · 嘹亮、字正腔圆, group: 普通话女声, description: Bellona，普通话女声}
+        - {id: Elias, name: 墨讲师 · 讲解型, group: 普通话女声, description: Elias，普通话女声}
+        - {id: Ethan, name: 晨煦 · 阳光温暖，略带北方口音, group: 普通话男声, description: Ethan，普通话男声}
+        - {id: Moon, name: 月白 · 洒脱帅气, group: 普通话男声, description: Moon，普通话男声}
+        - {id: Kai, name: 凯 · 低沉舒缓，像耳边说话, group: 普通话男声, description: Kai，普通话男声}
+        - {id: Andre, name: 安德雷 · 磁性沉稳, group: 普通话男声, description: Andre，普通话男声}
+        - {id: Nofish, name: 不吃鱼 · 不卷舌的设计师, group: 普通话男声, description: Nofish，普通话男声}
+        - {id: Ryan, name: 甜茶 · 戏感十足, group: 普通话男声, description: Ryan，普通话男声}
+        - {id: Neil, name: 阿闻 · 新闻主播, group: 普通话男声, description: Neil，普通话男声}
+        - {id: 'Eldric Sage', name: 沧明子 · 沉稳睿智的长者, group: 普通话男声, description: Eldric Sage，普通话男声}
+        - {id: Vincent, name: 田叔 · 沙哑烟嗓, group: 普通话男声, description: Vincent，普通话男声}
+        - {id: Arthur, name: 徐大爷 · 乡村说书人, group: 普通话男声, description: Arthur，普通话男声}
+        - {id: 'Radio Gol', name: 拉迪奥·戈尔 · 足球解说, group: 普通话男声, description: Radio Gol，普通话男声}
+        - {id: Bella, name: 萌宝 · 小女孩, group: 童声, description: Bella，童声}
+        - {id: Bunny, name: 萌小姬 · 萌系小女孩, group: 童声, description: Bunny，童声}
+        - {id: Mochi, name: 沙小弥 · 机灵的小大人, group: 童声, description: Mochi，童声}
+        - {id: Pip, name: 顽屁小孩 · 调皮男孩, group: 童声, description: Pip，童声}
+        - {id: Jennifer, name: 詹妮弗 · 电影感美式女声, group: 外籍口音, description: Jennifer，外籍口音}
+        - {id: Aiden, name: 艾登 · 美式少年, group: 外籍口音, description: Aiden，外籍口音}
+        - {id: Sohee, name: 素熙 · 温柔的韩国姐姐, group: 外籍口音, description: Sohee，外籍口音}
+        - {id: 'Ono Anna', name: 小野杏 · 调皮的青梅竹马（日式）, group: 外籍口音, description: Ono Anna，外籍口音}
+        - {id: Bodega, name: 博德加 · 热情的西班牙大叔, group: 外籍口音, description: Bodega，外籍口音}
+        - {id: Sonrisa, name: 索尼莎 · 开朗的拉美姑娘, group: 外籍口音, description: Sonrisa，外籍口音}
+        - {id: Alek, name: 阿列克 · 外冷内热的俄罗斯人, group: 外籍口音, description: Alek，外籍口音}
+        - {id: Dolce, name: 多尔切 · 慵懒的意大利人, group: 外籍口音, description: Dolce，外籍口音}
+        - {id: Lenn, name: 莱恩 · 理性的德国青年, group: 外籍口音, description: Lenn，外籍口音}
+        - {id: Emilien, name: 埃米尔安 · 浪漫的法国人, group: 外籍口音, description: Emilien，外籍口音}
+        - {id: Dylan, name: 晓东 · 北京话 · 胡同少年, group: 方言, description: Dylan，方言}
+        - {id: Peter, name: 李彼得 · 天津话 · 相声味, group: 方言, description: Peter，方言}
+        - {id: Jada, name: 阿珍 · 上海话 · 爽利阿姐, group: 方言, description: Jada，方言}
+        - {id: Li, name: 老李 · 南京话 · 耐心的瑜伽老师, group: 方言, description: Li，方言}
+        - {id: Marcus, name: 秦川 · 陕西话 · 话少实在, group: 方言, description: Marcus，方言}
+        - {id: Roy, name: 阿杰 · 闽南语 · 风趣, group: 方言, description: Roy，方言}
+        - {id: Sunny, name: 晴儿 · 四川话 · 甜妹, group: 方言, description: Sunny，方言}
+        - {id: Eric, name: 程川 · 四川话 · 成都街头, group: 方言, description: Eric，方言}
+        - {id: Rocky, name: 阿强 · 粤语 · 幽默, group: 方言, description: Rocky，方言}
+        - {id: Kiki, name: 阿清 · 粤语 · 温柔港女, group: 方言, description: Kiki，方言}
     user_voice: Ethan
   qwen_cloud_plus:
     name: 千问 Qwen-Audio 3.1 TTS Plus
     adapter: qwen_cloud
-    description: 高表现力候选，使用导演指令控制表达。
+    worker: null
+    description: 高表现力：每段自然语言指令 + 行内情绪与副语言标签（轻笑、叹气等），原生语速；4 个官方音色，另可用方言提示（粤语等）。
     license: 阿里云百炼（按量计费）
     options: {model: qwen-audio-3.1-tts-plus, instructions: true}
     voices:
       presets:
-        - {id: longanlingxin_v3.1, name: 灵心}
-        - {id: longanhuan_v3.1, name: 安欢}
+        - {id: longanlingxin_v3.1, name: 龙安灵心 · 温暖陪伴女声, group: 普通话, description: longanlingxin_v3.1}
+        - {id: longanhuan_v3.1, name: 龙安欢 · 活泼女声, group: 普通话, description: longanhuan_v3.1}
+        - {id: longanfengyue_v3.1, name: 龙安风悦 · 女声, group: 普通话, description: longanfengyue_v3.1}
+        - {id: xunanchuan_v3.1, name: 许南川 · 男声, group: 普通话, description: xunanchuan_v3.1}
+        - {id: anhuan_yue, name: 龙安欢 · 粤语, group: 方言, description: longanhuan_v3.1 + 方言提示 zh-yue（模型会把用词转成方言口语，建议先试听）, preset: longanhuan_v3.1, params: {language_hints: [zh-yue]}}
+        - {id: nanchuan_yue, name: 许南川 · 粤语, group: 方言, description: xunanchuan_v3.1 + 方言提示 zh-yue（模型会把用词转成方言口语，建议先试听）, preset: xunanchuan_v3.1, params: {language_hints: [zh-yue]}}
+        - {id: anhuan_sc, name: 龙安欢 · 四川话, group: 方言, description: longanhuan_v3.1 + 方言提示 zh-sc（模型会把用词转成方言口语，建议先试听）, preset: longanhuan_v3.1, params: {language_hints: [zh-sc]}}
+        - {id: nanchuan_sc, name: 许南川 · 四川话, group: 方言, description: xunanchuan_v3.1 + 方言提示 zh-sc（模型会把用词转成方言口语，建议先试听）, preset: xunanchuan_v3.1, params: {language_hints: [zh-sc]}}
+        - {id: nanchuan_ne, name: 许南川 · 东北话, group: 方言, description: xunanchuan_v3.1 + 方言提示 zh-ne（模型会把用词转成方言口语，建议先试听）, preset: xunanchuan_v3.1, params: {language_hints: [zh-ne]}}
+        - {id: anhuan_sh, name: 龙安欢 · 上海话, group: 方言, description: longanhuan_v3.1 + 方言提示 zh-sh（模型会把用词转成方言口语，建议先试听）, preset: longanhuan_v3.1, params: {language_hints: [zh-sh]}}
     user_voice: longanhuan_v3.1
+  qwen_cloud_audio_flash:
+    name: 千问 Qwen-Audio 3.1 TTS Flash
+    adapter: qwen_cloud
+    worker: null
+    description: 与 Plus 同样支持每段指令和行内标签，按 token 计费、更便宜；音色多，覆盖陪伴、播讲、童声和口音。
+    license: 阿里云百炼（按量计费）
+    options: {model: qwen-audio-3.1-tts-flash, instructions: true}
+    voices:
+      presets:
+        - {id: longanlingxin_v3.1, name: 龙安灵心 · 温暖陪伴, group: 陪伴女声, description: longanlingxin_v3.1}
+        - {id: longanhuan_v3.1, name: 龙安欢 · 活泼, group: 陪伴女声, description: longanhuan_v3.1}
+        - {id: yuxiaoyun_v3.1, name: 于小云 · 元气亲切, group: 陪伴女声, description: yuxiaoyun_v3.1}
+        - {id: qiaoxiaojiao_v3.1, name: 活泼可爱, group: 陪伴女声, description: qiaoxiaojiao_v3.1}
+        - {id: wenhuaiqing_v3.1, name: 清澈柔和, group: 陪伴女声, description: wenhuaiqing_v3.1}
+        - {id: xieshurou_v3.1, name: 温柔知性, group: 陪伴女声, description: xieshurou_v3.1}
+        - {id: anruorou_v3.1, name: 气声、知性, group: 陪伴女声, description: anruorou_v3.1}
+        - {id: yeqinghe_v3.1, name: 温暖柔和, group: 陪伴女声, description: yeqinghe_v3.1}
+        - {id: longyan_v3.1, name: 温暖亲切, group: 陪伴女声, description: longyan_v3.1}
+        - {id: longfeifei_v3.1, name: 甜美, group: 陪伴女声, description: longfeifei_v3.1}
+        - {id: longwan_v3.1, name: 温柔细腻, group: 陪伴女声, description: longwan_v3.1}
+        - {id: longxing_v3.1, name: 邻家女孩, group: 陪伴女声, description: longxing_v3.1}
+        - {id: longyuan_v3.1, name: 温暖治愈, group: 陪伴女声, description: longyuan_v3.1}
+        - {id: xunanchuan_v3.1, name: 许南川, group: 陪伴男声, description: xunanchuan_v3.1}
+        - {id: anmingyuan_v3.1, name: 清朗自然, group: 陪伴男声, description: anmingyuan_v3.1}
+        - {id: huozhuoshi_v3.1, name: 清亮, group: 陪伴男声, description: huozhuoshi_v3.1}
+        - {id: longcheng_v3.1, name: 聪慧、有磁性, group: 陪伴男声, description: longcheng_v3.1}
+        - {id: longze_v3.1, name: 温暖元气, group: 陪伴男声, description: longze_v3.1}
+        - {id: longshao_v3.1, name: 积极阳光, group: 陪伴男声, description: longshao_v3.1}
+        - {id: longanyang_v3.1, name: 阳光大男孩, group: 陪伴男声, description: longanyang_v3.1}
+        - {id: longtian_v3.1, name: 磁性理性, group: 陪伴男声, description: longtian_v3.1}
+        - {id: longxiaocheng_v3.1, name: 低沉磁性, group: 陪伴男声, description: longxiaocheng_v3.1}
+        - {id: longhao_v3.1, name: 略带忧郁, group: 陪伴男声, description: longhao_v3.1}
+        - {id: longanzhi_v3.1, name: 睿智成熟, group: 陪伴男声, description: longanzhi_v3.1}
+        - {id: longsanshu_v3.1, name: 沉稳有质感, group: 陪伴男声, description: longsanshu_v3.1}
+        - {id: longjing_v3.1, name: 新闻女声, group: 播讲, description: longjing_v3.1}
+        - {id: longshu_v3.1, name: 沉稳新闻男声, group: 播讲, description: longshu_v3.1}
+        - {id: longyue_v3.1, name: 温暖磁性的有声书女声, group: 播讲, description: longyue_v3.1}
+        - {id: longnan_v3.1, name: 睿智的有声书男声, group: 播讲, description: longnan_v3.1}
+        - {id: libai_v3.1, name: 古诗吟诵, group: 播讲, description: libai_v3.1}
+        - {id: longke_v3.1, name: 童声, group: 童声, description: longke_v3.1}
+        - {id: longniuniu_v3.1, name: 阳光男孩, group: 童声, description: longniuniu_v3.1}
+        - {id: longling_v3.1, name: 稚气女孩, group: 童声, description: longling_v3.1}
+        - {id: longlaotie_v3.1, name: 东北老铁 · 直爽, group: 口音与角色, description: longlaotie_v3.1}
+        - {id: andi_v3.1, name: ABC 口音, group: 口音与角色, description: andi_v3.1}
+        - {id: loongbella_v3.1, name: 干练知性 · 中英双语, group: 口音与角色, description: loongbella_v3.1}
+        - {id: longanyuanfei_v3.1, name: 傲娇贵妃, group: 口音与角色, description: longanyuanfei_v3.1}
+    user_voice: anmingyuan_v3.1
   fake:
     name: 测试引擎（假音频）
     adapter: generic

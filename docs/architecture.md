@@ -31,10 +31,10 @@
           │ ③ analyze.md（千问或 Gemini，JSON）→ Perception + StrategyPlan │
           │ ④ 规则层 apply_rules：安全优先 / 低置信度先追问 / 不连续追问 /   │
           │    不同意见先承认动机 / 声音参数收敛 + 风格指令过滤 / 角色边界     │
-          │ ⑤ generate.md（千问或 Gemini，JSON）→ {say, note}              │
+          │ ⑤ generate.md（千问或 Gemini，JSON）→ {messages[1–3], note}   │
           └────────────────────────────────────────────────────────────┘
      ──► ⑥ 输出防护：可朗读化 → 检查（出戏 / 泄露 / 隐私 / 太长 / 公式）→ 重写一次 → 兜底台词
-     ──► 保存 Turn / Variant（含 guard、memory_trace）──► 返回前端（say 显示在气泡里，note 显示成屏幕卡片）
+     ──► 保存 Turn / Variant（含 guard、memory_trace）──► 返回前端（每条消息一个气泡依次弹出，note 显示成屏幕卡片）
      ──► 后台：记忆抽取 → 写入防护 → 段摘要 →（新的一次聊天开始时）情节收尾与反思 → 衰减归档
      ──► 后台：配音导演（LLM / 规则 / plain）→ 配音脚本 SpeechScript（与引擎无关，经过确定性校验）
 前端 ──► /speech ──► 引擎适配器 ──► 本地 TTS worker（按需启停）──► 后处理（重采样 / 变速 / 停顿 / 响度）──► WAV
@@ -82,7 +82,7 @@
 Instance(card_id, card 快照, label, tts=TTSBinding(engine, voice_id, base_style, base_speed, volume_db, director,
          engine_params), memory_mode, scenario_id, tags, canary)
  ├─ Turn(idx, episode, user_text, user_audio, voice_evidence, perception, selected_variant_id)
- │   └─ Variant(plan, reply_text, note, audio_path, speech_script, render, overrides, latency_ms, guard,
+ │   └─ Variant(plan, reply_text, parts, note, audio_parts, speech_script, render, overrides, latency_ms, guard,
  │             memory_trace)
  ├─ MemoryItem(kind, content, evidence, source_turn_ids, importance, confidence, origin, sensitive, pinned, status, …)
  ├─ Summary(level = segment | episode, turn_from, turn_to, content)

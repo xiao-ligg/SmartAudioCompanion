@@ -22,11 +22,13 @@ from ..schemas import RenderInfo, SegmentRender, SpeechScript, TTSBinding
 from .audio_utils import write_wav
 from .base import TTSError
 from .engines.adapters import ADAPTERS
-from .engines.base import EngineAdapter, common_dropped
+from .engines.base import CuedSegment, EngineAdapter, common_dropped
 from .engines.registry import EngineRegistry
 from .postprocess import (fade, gain_db, peak_limit, resample_hq, rms_normalize, silence, time_stretch, to_mono,
                           trim_silence)
 from .supervisor import Supervisor
+
+PART_GAP_MS = 450  # 整份合成（导出、短剧）时消息之间的间隔
 
 
 class TTSService:
@@ -93,11 +95,32 @@ class TTSService:
         return b
 
     # ------------------------------------------------------------ 渲染
-    def render(self, script: SpeechScript, binding: TTSBinding) -> tuple[bytes, RenderInfo]:
+    @staticmethod
+    def cued_segments(script: SpeechScript, engine_id: str, part: Optional[int] = None) -> tuple[list[CuedSegment], int]:
+        """附上这个引擎的输入转换结果。转换属于别的引擎、或导演段已改动时不用。返回（段, 用上转换的段数）。"""
+        cues = script.cues if script.cues and script.cues.engine == engine_id and \
+            len(script.cues.items) == len(script.segments) else None
+        out, used = [], 0
+        for i, seg in enumerate(script.segments):
+            if part is not None and seg.part != part:
+                continue
+            cue = cues.items[i] if cues else None
+            if cue is not None and (cue.source_text != seg.text or not (cue.tagged_text or cue.instruction or
+                                                                        cue.emo_weights)):
+                cue = None
+            used += cue is not None
+            out.append(CuedSegment(**seg.model_dump(), cue=cue))
+        return out, used
+
+    def render(self, script: SpeechScript, binding: TTSBinding, part: Optional[int] = None) -> tuple[bytes, RenderInfo]:
+        """合成整份脚本，或只合成第 part 条消息（多条回复逐条合成、边播边合成）。"""
         e = self.registry.engine(binding.engine)
         voice = self.registry.resolve_voice(e.id, binding.voice_id, require_ref=not e.dev)
         adapter = self.adapter(e.id)
         sr = self.settings.tts_output_sr
+        segments, cued = self.cued_segments(script, e.id, part)
+        if not segments:
+            raise TTSError(f"配音脚本里没有第 {(part or 0) + 1} 条消息")
         pieces: list[np.ndarray] = []
         segs: list[SegmentRender] = []
         dropped: list[str] = []
@@ -105,7 +128,11 @@ class TTSService:
         lease = self.supervisor.lifecycle if e.worker else nullcontext()
         with lease, self._locks[e.worker or e.id]:
             self.ensure_engine(e.id)
-            for group in adapter.groups(script.segments, binding, manual=script.director == "user"):
+            segs_part = segments[0].part
+            for group in adapter.groups(segments, binding, manual=script.director == "user"):
+                if pieces and group[0].part != segs_part:
+                    pieces.append(silence(sr, PART_GAP_MS))  # 整份合成时，消息之间留一点间隔
+                segs_part = group[0].part
                 sa = adapter.synthesize_group(group, voice, binding)
                 x = trim_silence(to_mono(sa.samples), sa.sr)
                 x = resample_hq(x, sa.sr, sr)
@@ -128,6 +155,9 @@ class TTSService:
         info = RenderInfo(engine=e.id, voice_id=voice.id, sample_rate=sr, duration_s=round(duration, 3),
                           infer_ms=infer_total, rtf=round(infer_total / 1000 / duration, 3) if duration else 0.0,
                           segments=segs, dropped=dropped)
-        if len(segs) < len(script.segments):
-            info.notes.append(f"{len(script.segments)} 个导演段合为 {len(segs)} 次连续合成")
+        if len(segs) < len(segments):
+            info.notes.append(f"{len(segments)} 个导演段合为 {len(segs)} 次连续合成")
+        if adapter.caps.prep:
+            info.notes.append(f"{cued}/{len(segments)} 段使用了配音输入转换（{adapter.caps.prep}）" if cued
+                              else "没有可用的配音输入转换，按导演标注直接映射")
         return write_wav(y, sr), info

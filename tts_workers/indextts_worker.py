@@ -26,12 +26,20 @@ def main() -> None:
         ap.add_argument("--model-dir", default="checkpoints"),
         ap.add_argument("--fp32", action="store_true", help="不用 bf16"),
         ap.add_argument("--module", default="indextts.infer_v2_5", help="2.0 用 indextts.infer_v2"),
+        ap.add_argument("--require-cuda", action="store_true",
+                        help="CUDA 不可用时退出（交给进程管理器重启），而不是退回 CPU 模式慢速运行"),
     ))
     holder: dict = {}
 
     def load():
         import importlib
 
+        if args.require_cuda:
+            import torch
+
+            if not torch.cuda.is_available():
+                log.error("CUDA 不可用（--require-cuda），退出等待重启")
+                os._exit(3)
         IndexTTS2 = importlib.import_module(args.module).IndexTTS2
         kwargs, dropped = filter_kwargs(IndexTTS2.__init__, {
             "cfg_path": os.path.join(args.model_dir, "config.yaml"), "model_dir": args.model_dir,

@@ -121,7 +121,7 @@ def make_speakable(text: str, role_name: str = "") -> Speakable:
     t = re.sub(r"[，,]([。！？!?…])", r"\1", t)
     t = re.sub(r"^[，。；、\s]+", "", t)
     t = re.sub(r"[，、；\s]+$", "", t)
-    if t and t[-1] not in "。！？!?…”\"":
-        t += "。"
+    if t and t[-1] not in "。！？!?….”\"'’":
+        t += "." if re.search(r"[A-Za-z]\W*$", t) else "。"
     out.say = t.strip() if t.strip("。") else ""
     return out

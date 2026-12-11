@@ -14,7 +14,7 @@
 from __future__ import annotations
 
 from datetime import datetime, timezone
-from typing import Any, Literal, Optional
+from typing import Any, Literal, Optional, get_args
 
 from pydantic import BaseModel, Field, field_validator, model_validator
 
@@ -101,6 +101,7 @@ class SpeechSegment(BaseModel):
     pause_after_ms: int = Field(0, ge=0, le=5000)
     nonverbal: Optional[NonVerbal] = None  # 段前的非语言声音
     emphasis: list[str] = []
+    part: int = Field(0, ge=0)  # 属于第几条回复（多条回复各自成段、各自合成）
 
     def ends_at_break(self) -> bool:
         tail = self.text.rstrip().rstrip("”’」』）)\"'").rstrip()
@@ -145,6 +146,27 @@ class SpeechScript(BaseModel):
     director: str = "rules"  # llm / rules / plain / user（用户在界面上改过）
     segments: list[SpeechSegment]
     notes: list[str] = []  # 校验与回退记录
+    cues: Optional["EngineCues"] = None  # 按实例 TTS 引擎生成的输入转换（见 speech/prep）
+
+    def part_count(self) -> int:
+        return max((s.part for s in self.segments), default=0) + 1
+
+
+class SegmentCue(BaseModel):
+    """某个引擎对一个导演段的具体输入。source_text 用来判断导演段是否被改过（改过则作废）。"""
+
+    source_text: str
+    tagged_text: Optional[str] = None  # 带行内标签的正文（Fish S2 / Qwen-Audio）
+    instruction: Optional[str] = None  # 自然语言风格指令（Qwen-Audio / Qwen3-TTS / VoxCPM）
+    emo_weights: Optional[dict[str, float]] = None  # IndexTTS 的情感权重（8 种情绪）
+
+
+class EngineCues(BaseModel):
+    engine: str
+    profile: str
+    model: str = ""
+    items: list[SegmentCue] = []
+    notes: list[str] = []
 
 
 class SegmentRender(BaseModel):
@@ -165,6 +187,24 @@ class RenderInfo(BaseModel):
     segments: list[SegmentRender] = []
     dropped: list[str] = []  # 该引擎不支持、被忽略的功能
     notes: list[str] = []
+
+
+class ReplyPart(BaseModel):
+    """一条回复消息（一个对话框）。purpose 是这条消息承担的回应目的。"""
+
+    say: str
+    purpose: Optional[StrategyName] = None
+
+    @field_validator("purpose", mode="before")
+    @classmethod
+    def _purpose(cls, v):
+        return v if v in get_args(StrategyName) else None
+
+
+class PartAudio(BaseModel):
+    audio_path: str
+    render: Optional[RenderInfo] = None
+    latency_ms: int = 0
 
 
 # ---------------------------------------------------------------- 角色卡 / 情境 / 策略
@@ -496,6 +536,19 @@ class Variant(BaseModel):
     # 本版本各环节实际使用的模型（understanding / generation）。Gemini 带 "gemini:" 前缀；
     # 实例选了 Gemini 而这里是千问，说明本轮 Gemini 不可用、已改用千问。
     models: dict[str, str] = {}
+    # 多条回复：每条一个对话框，reply_text 是各条用换行连接的全文。旧数据为 None，按一条处理。
+    parts: Optional[list[ReplyPart]] = None
+    audio_parts: list[Optional[PartAudio]] = []  # 每条回复单独合成的音频
+
+    def bubbles(self) -> list[ReplyPart]:
+        return self.parts or [ReplyPart(say=self.reply_text)]
+
+    def part_audio(self, i: int) -> Optional[PartAudio]:
+        if i < len(self.audio_parts) and self.audio_parts[i]:
+            return self.audio_parts[i]
+        if i == 0 and len(self.bubbles()) == 1 and self.audio_path:  # 旧数据：整轮一个音频
+            return PartAudio(audio_path=self.audio_path, render=self.render)
+        return None
 
 
 class Turn(BaseModel):

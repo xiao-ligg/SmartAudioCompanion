@@ -62,7 +62,8 @@ export const api = {
   },
   regenerate: (turnId, overrides) => request("POST", `/api/turns/${turnId}/regenerate`, overrides),
   selectVariant: (turnId, variantId) => request("POST", `/api/turns/${turnId}/select`, { variant_id: variantId }),
-  speech: (variantId, script) => request("POST", `/api/variants/${variantId}/speech`, { script: script || null }),
+  speech: (variantId, script, part = null) =>
+    request("POST", `/api/variants/${variantId}/speech`, { script: script || null, part }),
 
   memory: (instanceId) => request("GET", `/api/instances/${instanceId}/memory`),
   memoryLog: (instanceId) => request("GET", `/api/instances/${instanceId}/memory/log`),

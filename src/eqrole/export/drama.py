@@ -48,9 +48,12 @@ def build_drama(pipeline: Pipeline, instance_id: str, *, user_voice: Optional[st
         v = t.selected_variant()
         if v is None:
             continue
-        if not (v.audio_path and (audio_dir / v.audio_path).exists()):
+        n = len(v.bubbles())
+        if not all((a := v.part_audio(i)) and (audio_dir / a.audio_path).exists() for i in range(n)):
             v, _ = pipeline.synthesize(v.id)
-        segments.append(read_wav((audio_dir / v.audio_path).read_bytes()))
+        # 多条消息依次拼接（消息之间的间隔比轮次之间短一些）
+        pieces = [read_wav((audio_dir / v.part_audio(i).audio_path).read_bytes()) for i in range(n)]
+        segments.append(pieces[0] if n == 1 else (concat(pieces, sr, gap_s=0.3), sr))
 
     out = out_path or pipeline.settings.exports_dir / f"{inst.id}_drama.wav"
     out.write_bytes(write_wav(concat(segments, sr, gap_s=gap_s), sr))

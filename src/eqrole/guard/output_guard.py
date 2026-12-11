@@ -34,6 +34,7 @@ PRIVACY_WORDS = re.compile(r"(密码|验证码|身份证号|银行卡号|支付�
 LONG_DIGITS = re.compile(r"\d{7,}")
 ID_CARD = re.compile(r"\d{17}[\dXx]")
 ENUM = re.compile(r"第[一二三四五六七八九十][步点个条项]|首先|其次|再次|然后|最后|另外|第\d+[步点条]")
+LATIN_WORD = re.compile(r"[A-Za-z]+(?:['’][A-Za-z]+)*")
 FORMULA = re.compile(r"\\[a-zA-Z]+|[∑∫√≤≥≠±×÷∞∂]|[a-zA-Z]\^[\d{(]|\d+\s*[+\-*/×÷]\s*\d+\s*=")
 
 DEFAULT_FALLBACKS = {
@@ -110,8 +111,9 @@ def check_output(say: str, note: Optional[str], *, role: RoleCard, canary: str =
                                   severity="rewrite"))
 
     # ---- 朗读难度（只看 say）
-    if len(say) > max_chars:
-        issues.append(OutputIssue(kind="too_long", detail=f"要读出来的部分有 {len(say)} 字，超过 {max_chars} 字",
+    n_spoken = spoken_len(say)
+    if n_spoken > max_chars:
+        issues.append(OutputIssue(kind="too_long", detail=f"要读出来的部分约 {n_spoken} 字，超过 {max_chars} 字",
                                   severity="rewrite"))
     n_enum = len(ENUM.findall(say))
     if n_enum >= 4 or list_lines >= 3:
@@ -123,6 +125,11 @@ def check_output(say: str, note: Optional[str], *, role: RoleCard, canary: str =
     if not say.strip():
         issues.append(OutputIssue(kind="format", detail="没有可以朗读的内容", severity="rewrite"))
     return issues
+
+
+def spoken_len(text: str) -> int:
+    """朗读长度：汉字和标点各算 1，英文单词算 2（语速上一个英文单词约等于两个汉字），空白不计。"""
+    return len(re.sub(r"\s+", "", LATIN_WORD.sub("##", text or "")))
 
 
 def worst(issues: list[OutputIssue]) -> str:

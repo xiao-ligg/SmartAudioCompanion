@@ -57,7 +57,7 @@ class EngineConfig:
     description: str = ""
     dev: bool = False
     options: dict[str, Any] = field(default_factory=dict)
-    presets: list[dict] = field(default_factory=list)  # [{id, name, description}]
+    presets: list[dict] = field(default_factory=list)  # [{id, name, description, preset?, params?}]
     library: bool = False  # 使用音色库（参考音频克隆）
     user_voice: Optional[str] = None  # 有声短剧里用户台词用的音色
 
@@ -135,7 +135,7 @@ class EngineRegistry:
 
     def voice_options(self, engine_id: str) -> list[dict]:
         e = self.engine(engine_id)
-        out = [{"id": p["id"], "name": p.get("name", p["id"]), "kind": "preset",
+        out = [{"id": p["id"], "name": p.get("name", p["id"]), "kind": "preset", "group": p.get("group", ""),
                 "description": p.get("description", ""), "available": True} for p in e.presets]
         if e.library:
             out += [{**v, "kind": "library"} for v in self.library.info()]
@@ -146,7 +146,8 @@ class EngineRegistry:
         for p in e.presets:
             if p["id"] == voice_id:
                 return VoiceRef(id=voice_id, name=p.get("name", voice_id), kind="preset",
-                                preset=p.get("preset", voice_id), description=p.get("description", ""))
+                                preset=p.get("preset", voice_id), description=p.get("description", ""),
+                                params=dict(p.get("params") or {}))
         library = self.library if e.library else None
         if library and voice_id in library.voices:
             v = library.voices[voice_id]

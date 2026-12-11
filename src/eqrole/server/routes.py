@@ -33,6 +33,8 @@ def _audio_url(name: Optional[str]) -> Optional[str]:
 def _variant_out(v) -> dict:
     d = v.model_dump()
     d["audio_url"] = _audio_url(v.audio_path)
+    d["parts"] = [p.model_dump() for p in v.bubbles()]  # 旧数据也按一条消息返回
+    d["audio_urls"] = [_audio_url(a.audio_path) if (a := v.part_audio(i)) else None for i in range(len(d["parts"]))]
     return d
 
 
@@ -348,6 +350,7 @@ def select_variant(turn_id: str, body: SelectIn, request: Request):
 # ---------------------------------------------------------------- 语音
 class SpeechIn(BaseModel):
     script: Optional[SpeechScript] = None  # 用户编辑过的配音脚本；不传则用配音导演的结果
+    part: Optional[int] = None  # 只合成第几条消息（从 0 开始）；不传则依次合成全部
 
 
 @router.get("/variants/{variant_id}/script")
@@ -357,8 +360,10 @@ def speech_script(variant_id: str, request: Request):
 
 @router.post("/variants/{variant_id}/speech")
 def speech(variant_id: str, body: SpeechIn, request: Request):
-    v, info = _pl(request).synthesize(variant_id, body.script)
-    return {"variant": _variant_out(v), "audio_url": _audio_url(v.audio_path), "render": info}
+    v, info = _pl(request).synthesize(variant_id, body.script, part=body.part)
+    out = _variant_out(v)
+    url = out["audio_urls"][body.part] if body.part is not None else out["audio_url"] or out["audio_urls"][0]
+    return {"variant": out, "audio_url": url, "part": body.part, "render": info}
 
 
 # ---------------------------------------------------------------- 记忆（对用户透明、可编辑）

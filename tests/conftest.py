@@ -16,7 +16,6 @@ from eqrole.cards import Catalog
 from eqrole.config import PROJECT_ROOT, Settings
 from eqrole.schemas import EmotionScore
 from eqrole.speech.audio_utils import write_wav
-from eqrole.director.rules import split_sentences
 from eqrole.speech.base import ASRResult, SERResult
 from eqrole.speech.tts_service import TTSService
 from eqrole.store import Store
@@ -46,14 +45,15 @@ def default_analyze_payload(primary: str = "comfort", intent: str = "seek_suppor
     }
 
 
-AUXILIARY_KINDS = ("extract", "summarize", "episode", "guard", "scope_review", "edit_dialogue", "director")
+AUXILIARY_KINDS = ("extract", "summarize", "episode", "guard", "scope_review", "edit_dialogue", "director",
+                   "tts_prep")
 
 
 def classify(kind: str, messages) -> str:
     system = messages[0]["content"]
     if kind == "chat":
         return "chat"
-    for marker, name in (("“配音导演”", "director"), ("感知与策略规划", "analyze"), ("“策略规划”模块", "replan"), ("记忆整理员", "extract"),
+    for marker, name in (("“配音输入转换”", "tts_prep"), ("“配音导演”", "director"), ("感知与策略规划", "analyze"), ("“策略规划”模块", "replan"), ("记忆整理员", "extract"),
                          ("对话摘要员", "summarize"), ("情节回顾员", "episode"), ("安全审查员", "guard"),
                          ("角色任务审核员", "scope_review"), ("中文口语编辑", "edit_dialogue"), ("你正在扮演", "generate")):
         if marker in system:
@@ -78,14 +78,15 @@ class FakeLLM:
         self.json_hook = json_hook
         self.extract_ops = extract_ops or []
         self.episode_payload = episode_payload or {"summary": "对方聊了考试安排，约好今晚先过错题。", "ops": []}
-        self.director_hook: Optional[Callable[[str], dict]] = None  # say → 自定义的导演输出
+        self.director_hook: Optional[Callable[[str], dict]] = None  # 编号的句子清单 → 自定义的导演输出
+        self.prep_hook: Optional[Callable[[dict], dict]] = None  # 配音输入转换的请求数据 → 自定义输出
         self.calls: list[tuple[str, list]] = []
 
     def chat(self, messages, *, model=None, temperature=0.7, max_tokens=None) -> str:
         self.calls.append(("chat", messages))
         return self.reply
 
-    def _next_reply(self) -> str:
+    def _next_reply(self):
         if self.replies:
             return self.replies.pop(0) if len(self.replies) > 1 else self.replies[0]
         return self.reply
@@ -107,7 +108,10 @@ class FakeLLM:
                 plan["primary"] = m.group(1)
             return plan
         if kind == "generate":
-            return {"say": self._next_reply(), "note": self.note}
+            reply = self._next_reply()
+            if isinstance(reply, list):  # 多条消息：[(正文, 目的), ...]
+                return {"messages": [{"say": t, "purpose": p} for t, p in reply], "note": self.note}
+            return {"say": reply, "note": self.note}
         if kind == "extract":
             ops = self.extract_ops(messages) if callable(self.extract_ops) else self.extract_ops
             return {"ops": ops}
@@ -123,12 +127,19 @@ class FakeLLM:
             return json.loads(messages[1]["content"])["draft"]
         if kind == "director":
             m = re.search(r"<<<(data-[0-9a-f]+)\n(.*)\n\1>>>", messages[-1]["content"], re.S)
-            say = m.group(2) if m else ""
+            listing = m.group(2) if m else ""
             if self.director_hook:
-                return self.director_hook(say)
-            return {"segments": [{"text": t, "style": "温柔、关切", "emotion": "concerned", "emotion_intensity": 0.8,
-                                  "speed": 0.9, "pause_after_ms": 300, "nonverbal": "sigh" if i == 0 else None,
-                                  "emphasis": []} for i, t in enumerate(split_sentences(say))]}
+                return self.director_hook(listing)
+            numbers = [int(i) for i in re.findall(r"^\s+\[(\d+)\]", listing, re.M)]
+            return {"groups": [{"sentences": [i], "style": "温柔、关切", "emotion": "concerned", "emotion_intensity": 0.8,
+                                "speed": 0.9, "pause_after_ms": 300, "nonverbal": "sigh" if i == 0 else None,
+                                "emphasis": []} for i in numbers]}
+        if kind == "tts_prep":
+            data = json.loads(messages[1]["content"])
+            if self.prep_hook:
+                return self.prep_hook(data)
+            return {"items": [{"i": seg["i"], "tagged_text": None, "instruction": "轻声关切，语速放慢",
+                               "emotions": None} for seg in data["sentences"]]}
         raise AssertionError(f"未预期的 JSON 请求：{system[:80]}")
 
     def kinds(self, dialog_only: bool = True) -> list[str]:

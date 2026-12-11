@@ -133,9 +133,14 @@ function fillEngineDependent() {
     ${e.vram_gb ? ` · 显存约 ${e.vram_gb}GB` : ""} · 状态：${esc(ENGINE_STATUS_ZH[e.status] || e.status)}
     ${e.status === "stopped" ? "（试听或对话时自动启动）" : ""}${e.status === "unavailable" ? "（服务未运行）" : ""}`;
   const def = card.default_voices?.[e.id];
-  $("#c-voice").innerHTML = e.voices.map((v) => `<option value="${esc(v.id)}" ${v.available ? "" : "disabled"}
+  const option = (v) => `<option value="${esc(v.id)}" ${v.available ? "" : "disabled"}
     ${v.id === def ? "selected" : ""}>${esc(v.name)}${v.kind === "library" ? "（音色库）" : ""}${v.available ? "" : " · 未生成参考音频"}
-    ${v.id === def ? " · 角色卡默认" : ""}</option>`).join("");
+    ${v.id === def ? " · 角色卡默认" : ""}</option>`;
+  // 预设音色较多时按分组（普通话女声、方言……）显示
+  const groups = [...new Set(e.voices.map((v) => v.group || ""))];
+  $("#c-voice").innerHTML = groups.length > 1
+    ? groups.map((g) => `<optgroup label="${esc(g || "其他")}">${e.voices.filter((v) => (v.group || "") === g).map(option).join("")}</optgroup>`).join("")
+    : e.voices.map(option).join("");
   if ($("#c-voice").selectedOptions[0]?.disabled) {
     const first = e.voices.find((v) => v.available);
     if (first) $("#c-voice").value = first.id;
@@ -461,12 +466,15 @@ async function refreshModelEngines() {
   state.engines = await api.ttsEngines();
   const workers = new Map();
   for (const engine of state.engines) {
-    if (engine.managed && !workers.has(engine.worker)) workers.set(engine.worker, engine);
+    if (engine.worker && !workers.has(engine.worker)) workers.set(engine.worker, engine);
   }
+  $("#m-engines-help").textContent = [...workers.values()].some(e => e.managed)
+    ? "带加载按钮的引擎会在首次使用时启动，也可以在这里手动管理。"
+    : workers.size ? "本地引擎由服务器管理，当前状态如下。" : "当前未配置本地引擎。";
   $("#m-engines").innerHTML = [...workers.values()].map(e => `<div class="btn-row">
     <span>${esc(e.name.split(" · ")[0])} · ${esc(ENGINE_STATUS_ZH[e.status] || e.status)}</span>
-    <button class="btn sm" type="button" data-engine="${esc(e.id)}" data-running="${e.status === "running"}">
-      ${e.status === "running" ? "释放" : "加载"}</button></div>`).join("");
+    ${e.managed ? `<button class="btn sm" type="button" data-engine="${esc(e.id)}" data-running="${e.status === "running"}">
+      ${e.status === "running" ? "释放" : "加载"}</button>` : '<span class="small muted">服务器管理</span>'}</div>`).join("");
   renderStatus();
 }
 

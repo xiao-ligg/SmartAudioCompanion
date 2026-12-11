@@ -91,7 +91,7 @@ def extract_ops(llm: LLMClient, *, role_name: str, now_local: datetime, user_tex
     user = render("memory_extract_user.md", role_name=role_name, boundary=b, memories=memory_lines(similar),
                   context=context, user_text=user_text.replace(b, ""), reply=reply)
     return chat_model(llm, [{"role": "system", "content": system}, {"role": "user", "content": user}],
-                      ExtractResult, model=model, temperature=0.1)
+                      ExtractResult, model=model, temperature=0.1, strict_output=True)
 
 
 def summarize_segment(llm: LLMClient, *, role_name: str, turns: list[tuple[str, str]],
@@ -100,7 +100,7 @@ def summarize_segment(llm: LLMClient, *, role_name: str, turns: list[tuple[str, 
     system = render("memory_summarize.md", role_name=role_name)
     user = render("memory_summarize_user.md", role_name=role_name, boundary=b, turns=turns, previous=previous)
     return chat_model(llm, [{"role": "system", "content": system}, {"role": "user", "content": user}],
-                      SegmentSummary, model=model, temperature=0.2).summary.strip()
+                      SegmentSummary, model=model, temperature=0.2, strict_output=True).summary.strip()
 
 
 def close_episode(llm: LLMClient, *, role_name: str, date: str, turns: list[tuple[str, str]],
@@ -110,4 +110,4 @@ def close_episode(llm: LLMClient, *, role_name: str, date: str, turns: list[tupl
     user = render("memory_episode_user.md", role_name=role_name, boundary=b, date=date, turns=turns,
                   segments=segments, memories=memory_lines(memories))
     return chat_model(llm, [{"role": "system", "content": system}, {"role": "user", "content": user}],
-                      EpisodeResult, model=model, temperature=0.2)
+                      EpisodeResult, model=model, temperature=0.2, strict_output=True)

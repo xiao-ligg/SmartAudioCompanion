@@ -108,6 +108,15 @@ a { color: var(--primary); text-decoration: none; }
 .linkbtn { background: none; border: none; color: var(--primary); cursor: pointer; padding: 0; font-size: 12px; }
 .linkbtn:disabled { color: var(--muted); cursor: default; }
 .thinking .bubble { color: var(--muted); font-style: italic; }
+/* 多条回复：每条一个对话框，新回复依次弹出，播放时高亮正在说的那条 */
+.bubble-row { display: flex; align-items: flex-end; gap: 6px; }
+.bubble-row + .bubble-row { margin-top: 6px; }
+.bubble-row.pop { animation: bubble-pop .28s ease-out both; }
+.bubble-row.speaking .bubble { border-color: var(--primary); box-shadow: 0 0 0 2px color-mix(in srgb, var(--primary) 25%, transparent); }
+.part-play { opacity: .55; font-size: 11px; padding: 2px 4px; }
+.bubble-row:hover .part-play, .bubble-row.speaking .part-play { opacity: 1; }
+@keyframes bubble-pop { from { opacity: 0; transform: translateY(6px) scale(.98); } to { opacity: 1; transform: none; } }
+@media (prefers-reduced-motion: reduce) { .bubble-row.pop { animation: none; } }
 
 .composer { border-top: 1px solid var(--border); padding: 12px 18px; background: var(--surface); }
 .mic-settings { margin-bottom: 8px; font-size: 13px; }

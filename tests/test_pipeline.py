@@ -22,7 +22,7 @@ def test_slow_primary_uses_backup_and_reviews_unedited_draft(pipeline, fakes, mo
     pipeline.settings.analyze_model = "backup"
     generate_models = []
     original = llm.chat_json
-    def intermittent(messages, *, model=None, temperature=0.3):
+    def intermittent(messages, *, model=None, temperature=0.3, **kw):
         system = messages[0]["content"]
         if "你正在扮演" in system:
             generate_models.append(model)
@@ -31,7 +31,7 @@ def test_slow_primary_uses_backup_and_reviews_unedited_draft(pipeline, fakes, mo
         if "中文口语编辑" in system:
             assert model == "backup"
             raise LLMUnavailable("超时")
-        return original(messages, model=model, temperature=temperature)
+        return original(messages, model=model, temperature=temperature, **kw)
     monkeypatch.setattr(llm, "chat_json", intermittent)
     v = pipeline.run_turn(inst.id, text="聊会儿吧").selected_variant()
     assert generate_models == ["primary", "backup"]
@@ -437,8 +437,10 @@ def test_synthesize_with_director_script(pipeline, fakes, settings):
     assert (settings.audio_dir / v.audio_path).exists()
     assert info["engine"] == "fake" and info["sample_rate"] == 24000 and "tts" in v.latency_ms
     sent = fakes["workers"].worker_payloads()[-1]
-    assert sent["voice"] == "tone_a" and "语气关切" in sent["instruct"]
-    assert v.render.segments and v.speech_script.director == "llm"
+    # 配音输入转换（instruct）写的风格指令优先于按导演标注拼出的描述
+    assert sent["voice"] == "tone_a" and sent["instruct"] == "轻声关切，语速放慢"
+    assert v.render.segments and v.speech_script.director == "llm" and v.speech_script.cues.profile == "instruct"
+    assert any("配音输入转换" in n for n in v.render.notes) and v.part_audio(0).audio_path == v.audio_path
 
 
 def test_synthesize_with_user_edited_script(pipeline, fakes):

@@ -42,7 +42,8 @@ from ..speech.acoustic import prosody_features
 from ..speech.audio_utils import AudioError, read_wav, resample, write_wav
 from ..director import VoiceDirector
 from ..director.rules import plain_script
-from ..schemas import SpeechScript, TTSBinding
+from ..schemas import PartAudio, SpeechScript, TTSBinding
+from ..speech.prep import EnginePrep
 from ..speech.base import ASRProvider, SERProvider, TTSError, build_asr, build_ser
 from ..speech.tts_service import TTSService
 from ..store import Store, new_id
@@ -114,10 +115,12 @@ class Pipeline:
         self.input_guard = InputGuard(settings, llm_getter=lambda: self.llm, model_guard=guard_model)
         self.memory = MemoryManager(settings, store, llm_getter=lambda: self.llm, embedder_getter=lambda: self.embedder)
         self.director = VoiceDirector(settings, catalog, llm_getter=lambda: self.llm)
+        self.engine_prep = EnginePrep(lambda: self.llm, settings.director_model)
         self.gemini_usage = UsageMeter(settings.runtime_path / "gemini-usage.json", settings.timezone,
                                        settings.gemini_daily_calls)
         self._bg = ThreadPoolExecutor(2, thread_name_prefix="guard")
         self._director_pool = ThreadPoolExecutor(2, thread_name_prefix="director")
+        self._prep_pool = ThreadPoolExecutor(2, thread_name_prefix="tts-prep")  # 与导演并行，不能共用导演线程池
         self._script_futures: dict = {}
 
     # ------------------------------------------------------------ 懒加载组件（没有 Key 也能启动服务）
@@ -507,7 +510,7 @@ class Pipeline:
         if gen_model:
             models["generation"] = gen_model
 
-        variant = Variant(id=new_id("v"), turn_id=turn_id, plan=plan, reply_text=gen.say, note=gen.note,
+        variant = Variant(id=new_id("v"), turn_id=turn_id, plan=plan, reply_text=gen.say, parts=gen.parts, note=gen.note,
                           latency_ms=timer.ms, memory_trace=ctx.trace, guard=gen.guard, models=models)
         turn = Turn(id=turn_id, instance_id=inst.id, idx=len(inst.turns), episode=episode, user_text=text,
                     user_audio_path=audio_name, voice_evidence=evidence, perception=perception,
@@ -609,7 +612,7 @@ class Pipeline:
         if gen_model:
             models["generation"] = gen_model
 
-        variant = Variant(id=new_id("v"), turn_id=turn.id, plan=plan, reply_text=gen.say, note=gen.note,
+        variant = Variant(id=new_id("v"), turn_id=turn.id, plan=plan, reply_text=gen.say, parts=gen.parts, note=gen.note,
                           overrides=overrides, latency_ms=timer.ms, memory_trace=ctx.trace, guard=gen.guard,
                           models=models)
         self.store.add_variant(variant)
@@ -624,13 +627,37 @@ class Pipeline:
         v = prev[-1].selected_variant() if prev else None
         return v.speech_script if v else None
 
+    def _prep_profile(self, inst: Instance) -> Optional[str]:
+        try:
+            return self.tts.adapter(inst.tts.engine).caps.prep
+        except Exception:  # noqa: BLE001 - 引擎清单有误时合成阶段会报错，这里不重复处理
+            return None
+
     def _make_script(self, inst: Instance, turn: Turn, variant: Variant) -> SpeechScript:
+        """配音导演和配音输入转换并行（两者用同一套句子编号），完成后把转换结果拼到导演段上。"""
         t0 = time.perf_counter()
-        script = self.director.make(variant.reply_text, plan=variant.plan, perception=turn.perception, card=inst.card,
+        profile = self._prep_profile(inst)
+        prep = None
+        if profile and inst.tts.director == "llm":
+            prep = self._prep_pool.submit(self.engine_prep.run, variant.bubbles(), inst.tts, profile, plan=variant.plan,
+                                          perception=turn.perception, card=inst.card)
+        script = self.director.make(variant.bubbles(), plan=variant.plan, perception=turn.perception, card=inst.card,
                                     binding=inst.tts, prev=self._prev_script(inst, turn))
         script.notes.append(f"导演耗时 {int((time.perf_counter() - t0) * 1000)}ms")
+        if prep is not None:
+            try:
+                script = self.engine_prep.attach(script, prep.result(timeout=90))
+            except Exception as e:  # noqa: BLE001 - 转换失败不影响合成
+                log.warning("配音输入转换失败：%s", e)
+            script.notes.append(f"导演与配音输入转换共耗时 {int((time.perf_counter() - t0) * 1000)}ms")
         self.store.update_variant_script(variant.id, script)
         return script
+
+    def _prep_script(self, inst: Instance, turn: Optional[Turn], variant: Variant, script: SpeechScript) -> SpeechScript:
+        """对已有脚本（用户改过读法）重新做配音输入转换（引擎不支持或导演模式不是 llm 时原样返回）。"""
+        return self.engine_prep.prepare(script, inst.tts, self._prep_profile(inst), parts=variant.bubbles(),
+                                        plan=variant.plan, perception=turn.perception if turn else None,
+                                        card=inst.card)
 
     def _schedule_script(self, inst: Instance, turn: Turn, variant: Variant) -> None:
         """回复生成后预先算好配音脚本，前端请求合成时直接取用。失败只记日志（合成时会重算）。"""
@@ -661,25 +688,45 @@ class Pipeline:
         return self._make_script(inst, turn, v)
 
     # ------------------------------------------------------------ 语音合成
-    def synthesize(self, variant_id: str, script: Optional[SpeechScript] = None) -> tuple[Variant, dict]:
-        """按配音脚本合成。script 是用户在界面上编辑过的脚本（同样要通过校验：不能改文字，上限照旧）。"""
+    def synthesize(self, variant_id: str, script: Optional[SpeechScript] = None,
+                   part: Optional[int] = None) -> tuple[Variant, dict]:
+        """按配音脚本合成。script 是用户在界面上编辑过的脚本（同样要通过校验：不能改文字，上限照旧）。
+
+        part 指定只合成第几条消息（前端逐条合成、边播边合成）；不指定时依次合成所有消息。
+        每条消息的音频存在 variant.audio_parts；只有一条消息时同时写入 audio_path（兼容旧接口和导出）。
+        """
         v = self.store.get_variant(variant_id)
         turn = self.store.get_turn(v.turn_id)
         inst = self.store.get_instance(turn.instance_id, with_turns=False)
-        if script is not None:
-            from ..director.validate import ScriptInvalid
+        bubbles = v.bubbles()
+        strategy = v.plan.primary if v.plan else ""
+        if part is not None and not 0 <= part < len(bubbles):
+            raise PipelineError(f"这一轮只有 {len(bubbles)} 条消息")
+        from ..director.validate import ScriptInvalid, validate_script
 
+        edited = script is not None
+        if edited:
             try:
-                script = self.director.check_user_script(script, v.reply_text, v.plan.primary if v.plan else "")
+                script = self.director.check_user_script(script.model_copy(update={"cues": None}), bubbles, strategy)
             except ScriptInvalid as e:
                 raise PipelineError(f"配音脚本不合法：{e}") from e
+            script = self._prep_script(inst, turn, v, script)  # 用户改了读法，引擎输入按新标注重新生成
         else:
             # 历史脚本可能丢掉了段间空格；重合成时按原台词恢复。
-            from ..director.validate import validate_script
-            script = validate_script(self.get_script(variant_id), v.reply_text, strategy=v.plan.primary if v.plan else "")
-        wav, info = self.tts.render(script, inst.tts)
-        fname = f"{v.id}_{uuid.uuid4().hex[:6]}.wav"
-        (self.settings.audio_dir / fname).write_bytes(wav)
-        latency = {**v.latency_ms, "tts": info.infer_ms}
-        self.store.update_variant_speech(v.id, fname, script, info, latency)
-        return self.store.get_variant(v.id), info.model_dump(exclude={"segments"})
+            script = validate_script(self.get_script(variant_id), bubbles, strategy=strategy)
+        targets = [part] if part is not None else list(range(len(bubbles)))
+        infos = []
+        for i in targets:
+            t0 = time.perf_counter()
+            wav, info = self.tts.render(script, inst.tts, part=i)
+            fname = f"{v.id}_p{i}_{uuid.uuid4().hex[:6]}.wav"
+            (self.settings.audio_dir / fname).write_bytes(wav)
+            audio = PartAudio(audio_path=fname, render=info, latency_ms=int((time.perf_counter() - t0) * 1000))
+            self.store.update_variant_part_audio(v.id, i, audio, script, len(bubbles), reset=edited and i == targets[0])
+            infos.append(info)
+        if len(bubbles) == 1:
+            latency = {**v.latency_ms, "tts": infos[0].infer_ms}
+            self.store.update_variant_speech(v.id, fname, script, infos[0], latency)
+        out = infos[0].model_dump(exclude={"segments"}) if len(infos) == 1 else {
+            "parts": [i.model_dump(exclude={"segments"}) for i in infos]}
+        return self.store.get_variant(v.id), out

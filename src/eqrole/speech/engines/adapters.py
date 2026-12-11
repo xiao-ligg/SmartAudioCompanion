@@ -3,13 +3,15 @@
 from __future__ import annotations
 
 import json
+import re
 import time
 
 import httpx
 
 from ...schemas import SpeechSegment
 from ..base import TTSError
-from .base import EngineAdapter, EngineCaps, SegmentAudio, WorkerAdapter, common_dropped, decode_audio, zh_style
+from ..prep.profiles import EMO_KEYS, normalize_emo
+from .base import EngineAdapter, EngineCaps, SegmentAudio, WorkerAdapter, common_dropped, cue_of, decode_audio
 
 # IndexTTS-2.5 情感向量顺序：happy, angry, sad, afraid, disgusted, melancholic, surprised, calm
 EMO_VECTORS = {
@@ -36,12 +38,33 @@ FISH_STYLE_CUES = {"耳语": "whisper", "轻声": "low volume", "压低声音": 
                    "询问": "questioning tone", "好奇": "curious tone"}
 
 
+# Qwen-Audio-TTS：导演的通用非语言声音 → 官方副语言标签（没有对应的不加）
+QA_NONVERBAL = {"light_laugh": "[giggles]", "sigh": "[sighing]"}
+FLASH_TEXT_MAX = 600  # qwen3-tts-flash 单次请求的文字上限
+
+
 def emo_vector(emotion: str, intensity: float) -> list[float]:
     base = EMO_VECTORS.get(emotion, EMO_VECTORS["neutral"])
     scale = 0.3 + intensity  # 0.3–0.9：强度越高，情绪分量越明显
     vec = [round(min(0.9, v * scale), 3) for v in base[:7]]
     calm = round(max(0.1, 1.0 - sum(vec)), 3) if base[7] else 0.0
     return vec + [calm]
+
+
+def seg_vector(seg: SpeechSegment) -> list[float]:
+    """IndexTTS 实际使用的向量：优先用输入转换给的情感权重，否则查表；都按官方 webui 的方式归一化。"""
+    cue = cue_of(seg)
+    raw = [cue.emo_weights.get(k, 0.0) for k in EMO_KEYS] if cue and cue.emo_weights \
+        else emo_vector(seg.emotion, seg.emotion_intensity)
+    return normalize_emo(raw)
+
+
+def language_type(text: str) -> str:
+    cjk = len(re.findall(r"[\u3400-\u9fff]", text))
+    latin = len(re.findall(r"[A-Za-z]", text))
+    if cjk and cjk >= latin / 2:
+        return "Chinese"
+    return "English" if latin and not cjk else "Auto"
 
 
 class Qwen3TTSAdapter(WorkerAdapter):
@@ -51,7 +74,7 @@ class Qwen3TTSAdapter(WorkerAdapter):
     def caps(self) -> EngineCaps:  # type: ignore[override]
         if self.options.get("mode") == "clone":
             return EngineCaps(style="none", voice_kind="library")
-        return EngineCaps(style="instruct", voice_kind="preset")
+        return EngineCaps(style="instruct", voice_kind="preset", prep="instruct")
 
     def payload(self, seg, voice, binding):
         p = {"mode": self.options.get("mode", "custom"), "text": seg.text,
@@ -59,22 +82,22 @@ class Qwen3TTSAdapter(WorkerAdapter):
         if p["mode"] == "clone":
             p.update(ref_audio=str(voice.ref_audio), ref_text=voice.ref_text)
         else:
-            p.update(speaker=voice.preset, instruct=zh_style(seg, binding.base_style))
+            p.update(speaker=voice.preset, instruct=self.instruction(seg, binding))
         return p, False, []
 
 
 class IndexTTSAdapter(WorkerAdapter):
     """IndexTTS-2.5：克隆 + 8 维情感向量 + 原生语速（duration_factor）。"""
 
-    caps = EngineCaps(style="vector", native_speed=True, voice_kind="library")
+    caps = EngineCaps(style="vector", native_speed=True, voice_kind="library", prep="emo_vector")
 
     def delivery_key(self, seg, binding):
-        return emo_vector(seg.emotion, seg.emotion_intensity)
+        return tuple(round(v, 2) for v in seg_vector(seg))
 
     def payload(self, seg, voice, binding):
         rate = binding.base_speed * seg.speed
         p = {"text": seg.text, "spk_audio_prompt": str(voice.ref_audio), "lang": self.options.get("lang", "ZH"),
-             "emo_vector": emo_vector(seg.emotion, seg.emotion_intensity),
+             "emo_vector": seg_vector(seg),
              "emo_alpha": float(self.options.get("emo_alpha", 0.8)),
              "duration_factor": round(max(0.5, min(2.0, 1.0 / rate)), 3)}
         dropped = ["风格描述（用情感向量代替）"] if seg.style else []
@@ -84,11 +107,12 @@ class IndexTTSAdapter(WorkerAdapter):
 class VoxCPMAdapter(WorkerAdapter):
     """VoxCPM2：参考音频克隆 + 文本前括号风格描述（可控克隆）。"""
 
-    caps = EngineCaps(style="prefix", voice_kind="library")
+    caps = EngineCaps(style="prefix", voice_kind="library", prep="instruct")
 
     def payload(self, seg, voice, binding):
-        style = zh_style(seg, binding.base_style)
-        p = {"text": f"({style}){seg.text}" if style else seg.text, "reference_wav_path": str(voice.ref_audio),
+        style = self.instruction(seg, binding).replace("(", "（").replace(")", "）")
+        text = re.sub(r"^\s*\(", "（", seg.text)  # 正文开头的半角括号会被当成风格描述
+        p = {"text": f"({style}){text}" if style else text, "reference_wav_path": str(voice.ref_audio),
              "cfg_value": float(self.options.get("cfg_value", 2.0)),
              "inference_timesteps": int(self.options.get("inference_timesteps", 10))}
         if self.options.get("clone_mode", "combined") == "combined" and voice.ref_text:
@@ -100,10 +124,10 @@ class GenericAdapter(WorkerAdapter):
     """测试用 fake worker（假音频）；也可以对接任何实现同一协议的 worker。"""
 
     caps = EngineCaps(style="instruct", nonverbal=("light_laugh", "sigh", "breath", "hmm"), emphasis=True,
-                      voice_kind="preset")
+                      voice_kind="preset", prep="instruct")
 
     def payload(self, seg, voice, binding):
-        return {"text": seg.text, "voice": voice.preset or voice.id, "instruct": zh_style(seg, binding.base_style),
+        return {"text": seg.text, "voice": voice.preset or voice.id, "instruct": self.instruction(seg, binding),
                 "nonverbal": seg.nonverbal}, False, []
 
 
@@ -141,7 +165,7 @@ class FishS2Adapter(EngineAdapter):
     行内标签：语气、非语言声音、强调。"""
 
     caps = EngineCaps(style="tags", nonverbal=("light_laugh", "sigh", "breath", "hmm"), emphasis=True,
-                      voice_kind="library")
+                      voice_kind="library", prep="fish_tags")
     inline_speed_tolerance = 0.05  # 更明显的变速用独立音频精确处理
 
     def can_continue(self, previous, following, binding):
@@ -155,7 +179,9 @@ class FishS2Adapter(EngineAdapter):
         return self.synthesize_group([seg], voice, binding)
 
     def synthesize_group(self, group, voice, binding):
-        text = "".join(fish_text(seg, previous=group[i - 1] if i else None, base_style=binding.base_style)
+        # 有输入转换结果的段用 LLM 写的标签版，其余段按固定映射生成标签
+        text = "".join(cue_of(seg).tagged_text if cue_of(seg) and cue_of(seg).tagged_text else
+                       fish_text(seg, previous=group[i - 1] if i else None, base_style=binding.base_style)
                        for i, seg in enumerate(group))
         backend = self.options.get("backend", "s2cpp")
         params = {k: self.options[k] for k in ("temperature", "top_p", "top_k", "max_new_tokens") if k in self.options}
@@ -184,31 +210,52 @@ class FishS2Adapter(EngineAdapter):
 
 
 class QwenCloudAdapter(EngineAdapter):
-    """千问云端 TTS（qwen3-tts-flash）：预设音色 + instructions（模型支持时）。"""
+    """千问云端 TTS。
+
+    - qwen3-tts-flash：预设音色，没有风格控制（instruct 版已下线）；按文字设置 language_type；
+    - qwen-audio-3.x（如 qwen-audio-3.1-tts-plus）：instruction 整段指令 + 行内情绪/副语言标签，
+      rate 原生变速；预设音色可带 language_hints（方言）。
+    """
+
+    @property
+    def model(self) -> str:
+        return self.options.get("model") or getattr(self.settings, "qwen_tts_model", "qwen3-tts-flash")
+
+    @property
+    def audio_model(self) -> bool:
+        return self.model.startswith("qwen-audio")
 
     @property
     def caps(self) -> EngineCaps:  # type: ignore[override]
-        model = self.options.get("model") or getattr(self.settings, "qwen_tts_model", "qwen3-tts-flash")
-        supports_instruct = self.options.get("instructions", True) and (
-            "instruct" in model or model == "qwen-audio-3.1-tts-plus")
+        if self.audio_model:
+            instruct = bool(self.options.get("instructions", True))
+            return EngineCaps(style="instruct" if instruct else "none", native_speed=True,
+                              nonverbal=tuple(QA_NONVERBAL), voice_kind="preset", prep="qwen_audio" if instruct else None)
+        supports_instruct = self.options.get("instructions", True) and "instruct" in self.model
         return EngineCaps(style="instruct" if supports_instruct else "none", voice_kind="preset")
 
     def synthesize_segment(self, seg, voice, binding):
         s = self.settings
         if not s or not s.dashscope_api_key:
             raise TTSError("未配置 DASHSCOPE_API_KEY，无法使用千问云端 TTS。")
-        model = self.options.get("model") or s.qwen_tts_model
-        inp = {"text": seg.text, "voice": voice.preset}
-        if model == "qwen-audio-3.1-tts-plus":
+        model = self.model
+        cue = cue_of(seg)
+        if self.audio_model:
             base = s.qwen_audio_tts_base_url or s.dashscope_http_api_url
             url = f"{base.rstrip('/')}/services/audio/tts/SpeechSynthesizer"
-            inp.update(format="wav", sample_rate=24000)
+            text = cue.tagged_text if cue and cue.tagged_text else seg.text
+            if seg.nonverbal in QA_NONVERBAL and not (cue and cue.tagged_text):
+                text = QA_NONVERBAL[seg.nonverbal] + text
+            inp = {"text": text, "voice": voice.preset, **voice.params, "format": "wav", "sample_rate": 24000,
+                   "rate": round(max(0.5, min(2.0, binding.base_speed * seg.speed)), 3)}
             if self.caps.style == "instruct":
-                inp["instruction"] = zh_style(seg, binding.base_style)
+                inp["instruction"] = self.instruction(seg, binding)
         else:
             url = f"{s.dashscope_http_api_url.rstrip('/')}/services/aigc/multimodal-generation/generation"
+            inp = {"text": seg.text[:FLASH_TEXT_MAX], "voice": voice.preset, **voice.params}
+            inp.setdefault("language_type", language_type(seg.text))
             if self.caps.style == "instruct":
-                inp.update(instructions=zh_style(seg, binding.base_style), optimize_instructions=True)
+                inp.update(instructions=self.instruction(seg, binding), optimize_instructions=True)
         t0 = time.perf_counter()
         try:
             resp = self.http.post(url, json={"model": model, "input": inp}, timeout=min(self.timeout(), 60),
@@ -224,8 +271,9 @@ class QwenCloudAdapter(EngineAdapter):
         except httpx.HTTPError as e:
             raise TTSError(f"千问云端 TTS 网络错误：{e}") from e
         x, sr = decode_audio(content)
-        return SegmentAudio(x, sr, int((time.perf_counter() - t0) * 1000), request={"model": model, **inp},
-                            dropped=common_dropped(seg, self.caps))
+        dropped = common_dropped(seg, self.caps)
+        return SegmentAudio(x, sr, int((time.perf_counter() - t0) * 1000), native_speed=self.audio_model,
+                            request={"model": model, **inp}, dropped=dropped)
 
 
 ADAPTERS = {"qwen3_tts": Qwen3TTSAdapter, "indextts": IndexTTSAdapter, "voxcpm": VoxCPMAdapter,

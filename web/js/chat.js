@@ -15,9 +15,38 @@ const $ = (s) => document.querySelector(s);
 const state = {
   health: null, scenarios: [], strategies: [], intents: {}, engines: [], engineStatus: "", scriptLoading: new Set(),
   instance: null, selectedTurnId: null, busy: false, pending: null, failedTurn: null, tab: "panel",
+  freshVariant: null, popped: new Set(), playToken: null,
 };
 const player = new Audio();
 let stopPlayback = null;
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+/** 这一版回复的各条消息（旧数据按一条处理）。 */
+function bubblesOf(v) {
+  return v.parts?.length ? v.parts : [{ say: v.reply_text, purpose: null }];
+}
+
+/** 新回复依次弹出：下一条的出现时间取决于上一条的长短（0.5–0.9 秒）。 */
+function popDelays(bubbles) {
+  let t = 0;
+  return bubbles.map((b, i) => {
+    const d = t;
+    t += Math.min(900, Math.max(500, 300 + 25 * [...(bubbles[i].say || "")].length));
+    return d;
+  });
+}
+
+/** 播放时高亮正在说的那条消息（直接改 DOM，不重绘，避免打断弹出动画）。 */
+function setSpeaking(turnId, part) {
+  document.querySelectorAll(".bubble-row.speaking").forEach((el) => el.classList.remove("speaking"));
+  if (turnId == null) return;
+  document.querySelector(`.bubble-row[data-turn="${turnId}"][data-part="${part}"]`)?.classList.add("speaking");
+}
+
+function interruptPlayback() {
+  state.playToken = null;
+  if (stopPlayback) stopPlayback();
+}
 let voice = null;
 let microphone = null;
 let memoryPanel = null;
@@ -184,10 +213,20 @@ function renderMessages() {
       : "";
     const corrected = isAdvanced() && v.overrides ? `<span title="用户更正">已更正：${esc(overridesText(v.overrides, state.intents))}</span>` : "";
     const note = v.note ? `<div class="note-card"><div class="small muted">屏幕卡片（不朗读）</div>${esc(v.note)}</div>` : "";
+    const bubbles = bubblesOf(v);
+    const pop = state.freshVariant === v.id && !state.popped.has(v.id);
+    if (pop) state.popped.add(v.id);
+    const delays = popDelays(bubbles);
+    const rows = bubbles.map((b, i) => `<div class="bubble-row ${pop ? "pop" : ""}" data-turn="${t.id}" data-part="${i}"
+        ${pop ? `style="animation-delay:${delays[i]}ms"` : ""}>
+        <div class="bubble" ${isAdvanced() ? `data-select="${t.id}" title="点击查看分析"` : ""}>${esc(b.say)}</div>
+        ${bubbles.length > 1 ? `<button class="linkbtn part-play" data-play="${t.id}" data-part="${i}"
+          title="播放这一条" aria-label="播放第 ${i + 1} 条">▶</button>` : ""}</div>`).join("");
+    const anyAudio = (v.audio_urls || []).some(Boolean) || v.audio_url;
     parts.push(`<div class="msg bot ${isAdvanced() && t.id === state.selectedTurnId ? "selected" : ""}">
-      <div class="bubble" ${isAdvanced() ? `data-select="${t.id}" title="点击查看分析"` : ""}>${esc(v.reply_text)}</div>${note}
+      ${rows}${note}
       <div class="meta">${isAdvanced() ? strategyChip(v, state.strategies) + guardChip(v) : ""}
-        <button class="linkbtn" data-play="${t.id}">${v.audio_url ? "播放" : "合成语音"}</button>
+        <button class="linkbtn" data-play="${t.id}">${anyAudio ? (bubbles.length > 1 ? "依次播放" : "播放") : "合成语音"}</button>
         ${versions} ${corrected}</div></div>`);
   }
   if (state.pending) {
@@ -226,7 +265,7 @@ async function beginRequest(label) {
     return false;
   }
   state.busy = true;
-  if (stopPlayback) stopPlayback();
+  interruptPlayback();
   if (voice.continuous) await voice.pause(label);
   else setMicState("processing", label);
   return true;
@@ -261,6 +300,7 @@ async function sendTurn({ text, audio }) {
   state.pending = null;
   state.instance.turns.push(turn);
   state.selectedTurnId = turn.id;
+  state.freshVariant = selectedVariant(turn)?.id || null;
   renderAll();
   memoryPanel.refreshSoon();
   await endRequest(turn.id);
@@ -277,50 +317,77 @@ async function afterInteraction() {
   } else setMicState("idle", "麦克风未开启");
 }
 
-/** 为某轮当前选中的版本合成（如需要）并播放。script 是用户在“配音脚本”里调整过的脚本。 */
-async function speak(turnId, { script = null } = {}) {
+/**
+ * 为某轮当前选中的版本合成（如需要）并播放。多条消息逐条合成、按顺序连播：
+ * 播放第 i 条时就开始合成第 i+1 条。part 指定只播放某一条；script 是用户在“配音脚本”里调整过的脚本。
+ */
+async function speak(turnId, { script = null, part = null } = {}) {
   const t = findTurn(turnId);
   if (!t) return;
   const v = selectedVariant(t);
-  let url = v.audio_url;
-  if (!url || script) {
-    if (stopPlayback) stopPlayback();
-    const label = !isAdvanced() || state.engineStatus === "running" ? "正在准备语音回复……" : "启动 TTS 引擎并合成中……";
-    if (voice.continuous) await voice.pause(label);
-    else setMicState("processing", label);
-    try {
-      const res = await api.speech(v.id, script);
+  const n = bubblesOf(v).length;
+  const order = part === null ? [...Array(n).keys()] : [part];
+  interruptPlayback();
+  const token = {};
+  state.playToken = token;
+  const label = !isAdvanced() || state.engineStatus === "running" ? "正在准备语音回复……" : "启动 TTS 引擎并合成中……";
+  const fetchPart = (i, withScript) => {
+    const ready = v.audio_urls?.[i] || (n === 1 && v.audio_url);
+    if (ready && !withScript) return Promise.resolve(ready);
+    return api.speech(v.id, withScript ? script : null, i).then((res) => {
       Object.assign(v, res.variant);
-      url = res.audio_url;
       state.engineStatus = "running";
-      renderStatus();
-      renderMessages();
-      if (state.selectedTurnId === t.id) renderPanel();
+      return res.audio_url;
+    });
+  };
+  let next = fetchPart(order[0], Boolean(script));
+  for (let k = 0; k < order.length; k++) {
+    let url;
+    try {
+      if (!(v.audio_urls?.[order[k]]) || script) {
+        if (voice.continuous) await voice.pause(label);
+        else setMicState("processing", label);
+      }
+      url = await next;
     } catch (e) {
       toast(`语音合成失败：${e.message}`, true);
-      if (!state.busy) await afterInteraction();
-      return;
+      break;
     }
+    if (state.playToken !== token) return;  // 被新的操作打断
+    renderStatus();
+    renderMessages();
+    if (state.selectedTurnId === t.id && (k === 0 || script)) renderPanel();
+    // 播放这一条的同时合成下一条（编辑过的脚本已随第一条请求保存，后面各条直接用）
+    next = k + 1 < order.length ? fetchPart(order[k + 1], false) : null;
+    next?.catch(() => {});
+    const finished = await playUrl(url, { turnId, part: order[k], resume: false });
+    if (!finished || state.playToken !== token) return;
+    if (k + 1 < order.length) await sleep(250);  // 消息之间留一点间隔
   }
-  await playUrl(url);
+  if (state.playToken === token) state.playToken = null;
+  if (!state.busy) await afterInteraction();
 }
 
-async function playUrl(url) {
+/** 播放一段音频。返回 true 表示自然播完，false 表示被打断。resume=false 时播完不恢复麦克风监听。 */
+async function playUrl(url, { turnId = null, part = 0, resume = true } = {}) {
   if (stopPlayback) stopPlayback();
   if (voice.continuous) await voice.pause("角色说话中……");
   setMicState("playing", "播放中……");
   player.src = url;
-  await new Promise((resolve) => {
-    stopPlayback = () => { player.pause(); resolve(); };
-    player.onended = resolve;
-    player.onerror = resolve;
+  setSpeaking(turnId, part);
+  const finished = await new Promise((resolve) => {
+    stopPlayback = () => { player.pause(); resolve(false); };
+    player.onended = () => resolve(true);
+    player.onerror = () => resolve(true);
     player.play().catch(() => {
       toast("浏览器阻止了自动播放，请点击“播放”", true);
-      resolve();
+      resolve(false);
     });
   });
   stopPlayback = null;
-  if (!state.busy) await afterInteraction();
+  setSpeaking(null);
+  if (resume && !state.busy) await afterInteraction();
+  return finished;
 }
 
 // ------------------------------------------------------------ 分析面板
@@ -499,9 +566,10 @@ async function regenerate(t, v) {
   btn.textContent = "生成中……";
   let ok = false;
   try {
-    await api.regenerate(t.id, overrides);
+    const nv = await api.regenerate(t.id, overrides);
     await refreshInstance();
     state.selectedTurnId = t.id;
+    state.freshVariant = nv?.id || null;
     renderAll();
     ok = true;
   } catch (e) {
@@ -522,8 +590,9 @@ function scriptSection(v) {
   const emoOpts = (cur) => Object.entries(SPEECH_EMOTION_ZH).map(([k, n]) => `<option value="${k}" ${k === cur ? "selected" : ""}>${n}</option>`).join("");
   const nvOpts = (cur) => `<option value="">无</option>` + Object.entries(NONVERBAL_ZH)
     .map(([k, n]) => `<option value="${k}" ${k === cur ? "selected" : ""}>${n}</option>`).join("");
+  const multi = bubblesOf(v).length > 1;
   const rows = sc.segments.map((g, i) => `<div class="seg-row" data-seg="${i}">
-      <div class="seg-text">${i + 1}. ${esc(g.text)}</div>
+      <div class="seg-text">${multi ? `<span class="chip">第 ${(g.part || 0) + 1} 条</span> ` : ""}${i + 1}. ${esc(g.text)}</div>
       <label class="small">风格<input data-f="style" maxlength="24" value="${esc(g.style)}"></label>
       <div class="seg-grid">
         <label class="small">情绪<select data-f="emotion">${emoOpts(g.emotion)}</select></label>
@@ -534,17 +603,24 @@ function scriptSection(v) {
       ${slider(`s-spd-${i}`, "语速", 0.85, 1.15, g.speed, 0.01, "speed")}
       <label class="small">强调词（逗号分隔，最多 2 个）<input data-f="emphasis" value="${esc((g.emphasis || []).join("，"))}"></label>
     </div>`).join("");
-  const r = v.render;
-  const renderInfo = r ? `<div class="kv">已合成：${r.duration_s}s · 推理 ${r.infer_ms}ms · RTF ${r.rtf}
-      ${r.segments?.length ? ` · ${sc.segments.length} 个导演段，${r.segments.length} 次合成` : ""}
-      ${r.dropped?.length ? `<br>该引擎不支持（已忽略）：${esc(r.dropped.join("、"))}` : ""}</div>` : "";
+  const renders = (v.audio_parts || []).map((a) => a?.render).filter(Boolean);
+  if (!renders.length && v.render) renders.push(v.render);
+  const renderInfo = renders.map((r, i) => `<div class="kv">${renders.length > 1 ? `第 ${i + 1} 条` : "已合成"}：${r.duration_s}s · 推理 ${r.infer_ms}ms · RTF ${r.rtf}
+      ${r.segments?.length ? ` · ${r.segments.length} 次合成` : ""}
+      ${r.notes?.length ? `<br>${esc(r.notes.join("；"))}` : ""}
+      ${r.dropped?.length ? `<br>该引擎不支持（已忽略）：${esc(r.dropped.join("、"))}` : ""}</div>`).join("");
+  const cues = sc.cues ? `<details><summary class="small muted">配音输入转换（${esc(sc.cues.profile)}）</summary><ul class="small">
+      ${sc.cues.items.map((c, i) => `<li>${i + 1}. ${esc(c.tagged_text || c.instruction || (c.emo_weights ? Object.entries(c.emo_weights).filter(([, x]) => x > 0).map(([k, x]) => `${k} ${x}`).join("，") : "（用确定性映射）"))}
+        ${c.instruction && c.tagged_text ? `<br><span class="muted">${esc(c.instruction)}</span>` : ""}</li>`).join("")}
+      ${sc.cues.notes.map((n) => `<li class="muted">${esc(n)}</li>`).join("")}</ul></details>` : "";
   const caps = state.engines.find((e) => e.id === inst.tts.engine)?.caps;
   return `<section>${head}
     <div class="small muted">导演：${esc(DIRECTOR_ZH[sc.director] || sc.director)} · 引擎能力：${esc(capsText(caps))}</div>
     ${sc.notes?.length ? `<details><summary class="small muted">校验记录 ${sc.notes.length}</summary><ul class="small">${sc.notes.map((n) => `<li>${esc(n)}</li>`).join("")}</ul></details>` : ""}
+    ${cues}
     ${rows}
     <div class="btn-row"><button class="btn" id="btn-resynth">按脚本重新合成</button>
-      ${v.audio_url ? `<button class="btn ghost" id="btn-play">播放当前</button>` : ""}</div>
+      ${renders.length ? `<button class="btn ghost" id="btn-play">播放当前</button>` : ""}</div>
     ${renderInfo}
     <div class="kv">${esc(fmtLatency(v.latency_ms))}</div></section>`;
 }
@@ -719,8 +795,9 @@ function bindEvents() {
       renderPanel();
       if (state.tab !== "panel") switchTab("panel");
     } else if (el.dataset.play) {
-      speak(el.dataset.play);
+      speak(el.dataset.play, { part: el.dataset.part != null ? Number(el.dataset.part) : null });
     } else if (el.dataset.playUrl) {
+      interruptPlayback();
       playUrl(el.dataset.playUrl);
     } else if (el.dataset.ver) {
       switchVersion(el.dataset.ver, Number(el.dataset.delta));
