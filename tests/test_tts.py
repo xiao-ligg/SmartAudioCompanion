@@ -10,12 +10,15 @@ import yaml
 from eqrole.config import PROJECT_ROOT
 from eqrole.director.rules import plain_script, rule_script, split_sentences
 from eqrole.director.validate import ScriptInvalid, validate_script
-from eqrole.schemas import SpeechScript, SpeechSegment, StrategyPlan, TTSBinding, VoiceStyle
+from eqrole.schemas import SegmentCue, SpeechScript, SpeechSegment, StrategyPlan, TTSBinding, VoiceStyle
 from eqrole.speech.audio_utils import pcm16_to_wav, read_wav
 from eqrole.speech.base import TTSError
 from eqrole.speech.engines.adapters import emo_vector, fish_text
 from eqrole.speech.engines.registry import EngineRegistry
-from eqrole.speech.postprocess import resample_hq, rms_dbfs, rms_normalize, time_stretch, trim_silence
+from eqrole.speech.engines.base import CuedSegment
+from eqrole.speech.levels import LOW_DB, WHISPER_DB, group_level, segment_level, tag_level, word_level
+from eqrole.speech.postprocess import (TARGET_LUFS, level_gains, loudness, peak_limit, resample_hq, time_stretch,
+                                       trim_silence)
 from eqrole.speech.supervisor import Supervisor
 
 SAY = "准备了这么久，却没有得到想要的结果，确实会很难受。你愿意和我说说，最让你在意的是哪一部分吗？"
@@ -266,7 +269,112 @@ def test_time_stretch_and_helpers():
     assert len(resample_hq(x, 24000, 22050)) == pytest.approx(len(x) * 22050 / 24000, abs=2)
     padded = np.concatenate([np.zeros(sr), x, np.zeros(sr)])
     assert len(trim_silence(padded, sr)) < len(x) + sr * 0.1
-    assert rms_dbfs(rms_normalize(x)) == pytest.approx(-20, abs=0.1)
+
+
+# ---------------------------------------------------------------- 响度
+def _speechy(sr, seconds, amp=0.2, seed=0):
+    """带音节起伏的噪声，近似语音的响度特性。"""
+    rng = np.random.default_rng(seed)
+    t = np.arange(int(sr * seconds)) / sr
+    env = np.clip(np.sin(2 * np.pi * 3 * t), 0, None) ** 0.5
+    return (amp * rng.standard_normal(len(t)) * env).astype(np.float32)
+
+
+@pytest.mark.parametrize("sr", [24000, 48000])
+def test_loudness_matches_bs1770(sr):
+    t = np.arange(sr * 3) / sr
+    # BS.1770 的校准点：997 Hz、峰值 0.1 的正弦 = -23.0 LUFS
+    assert loudness((0.1 * np.sin(2 * np.pi * 997 * t)).astype(np.float32), sr) == pytest.approx(-23.0, abs=0.1)
+    x = _speechy(sr, 2.0)
+    gap = np.zeros(sr, np.float32)
+    # 门限去掉停顿：中间留一秒空白，响度基本不变（RMS 会低约 1.8 dB）
+    assert loudness(np.concatenate([x[:sr], gap, x[sr:]]), sr) == pytest.approx(loudness(x, sr), abs=0.3)
+    assert loudness(np.zeros(sr, np.float32), sr) == -70.0
+
+
+def test_peak_limit_only_touches_peaks():
+    sr = 24000
+    x = _speechy(sr, 3.0, 0.1)
+    spikes = [int(sr * 0.7), int(sr * 2.1)]
+    for i in spikes:
+        x[i:i + 24] = 1.2  # 1 ms 的超限瞬时峰
+    y = peak_limit(x, sr)
+    assert np.abs(y).max() <= 10 ** (-1 / 20) + 1e-6
+    far = np.ones(len(x), bool)
+    for i in spikes:
+        far[i - int(sr * 0.03):i + int(sr * 0.03)] = False
+    assert np.array_equal(y[far], x[far])  # 峰值 30 ms 以外原样不动，不整体缩小
+    quiet = _speechy(sr, 1.0, 0.05)
+    assert peak_limit(quiet, sr) is quiet
+
+
+@pytest.mark.parametrize("length", [1, 48])
+def test_peak_limit_preserves_short_clip_length(length):
+    samples = np.full(length, 1.1, dtype=np.float32)
+    limited = peak_limit(samples, 24000)
+    assert limited.shape == samples.shape
+    assert np.max(np.abs(limited)) <= 10 ** (-1 / 20) + 1e-6
+
+
+def test_level_gains_only_separate_quiet_groups():
+    sr = 24000
+    a, b = _speechy(sr, 2.0, 0.2, 1), _speechy(sr, 1.5, 0.05, 2)  # b 比 a 轻约 12 dB
+    out = lambda xs, gs: [loudness(x, sr) + g for x, g in zip(xs, gs)]  # noqa: E731
+    # 全是正常的组：同一个增益，整条归一到目标，组间起伏保留
+    g = level_gains([a, b], [0, 0], sr)
+    assert g[0] == pytest.approx(g[1])
+    assert loudness(np.concatenate([a * 10 ** (g[0] / 20), b * 10 ** (g[1] / 20)]), sr) == pytest.approx(TARGET_LUFS, abs=0.2)
+    # 引擎没有放轻耳语：单独压到比正常轻 6 dB
+    la, lb = out([a, a], level_gains([a, a], [0, WHISPER_DB], sr))
+    assert la == pytest.approx(TARGET_LUFS, abs=0.1) and lb == pytest.approx(TARGET_LUFS + WHISPER_DB, abs=0.1)
+    # 引擎已经轻到合适的范围：不再调整（与正常组同一增益）
+    quieter = a * 10 ** (-7 / 20)
+    g = level_gains([a, quieter], [0, WHISPER_DB], sr)
+    assert g[0] == pytest.approx(g[1])
+    # 轻过头（-12 dB）：拉回到目标下限（-9 dB），保证听得清
+    _, lb = out([a, b], level_gains([a, b], [0, WHISPER_DB], sr))
+    assert lb == pytest.approx(TARGET_LUFS + WHISPER_DB - 3, abs=0.2)
+    # 整条消息都压低声音：整条归一到放轻后的目标
+    (lb,) = out([b], level_gains([b], [LOW_DB], sr))
+    assert lb == pytest.approx(TARGET_LUFS + LOW_DB, abs=0.1)
+
+
+def test_quiet_levels_need_explicit_cues():
+    assert word_level("耳语，凑近了说") == WHISPER_DB
+    assert word_level("压低声音，像在说秘密") == LOW_DB
+    assert word_level("轻声、关切，语速放慢") == 0  # 常见的柔和语气照常处理
+    assert word_level("温柔，不要耳语") == 0 and word_level("Don't whisper.") == 0
+    assert tag_level("[whispering] 其实我也偷偷吃过一次。") == WHISPER_DB
+    assert tag_level("[soft tone] 其实我也偷偷吃过一次。") == 0
+    assert tag_level("[low voice] [chuckling] 其实我也偷偷吃过。[emphasis]别告诉别人。") == LOW_DB  # 声音、强调不打断
+    assert tag_level("[whispering] 嗯。[happy] 不过说回来，明天我们一起去吧！") == 0  # 只覆盖了一小部分
+    assert segment_level(seg("其实我也偷偷吃过。", style="压低声音")) == LOW_DB
+    cued = CuedSegment(text="其实我也偷偷吃过。", cue=SegmentCue(source_text="其实我也偷偷吃过。",
+                                                                 tagged_text="[whispers]其实我也偷偷吃过。"))
+    assert segment_level(cued) == WHISPER_DB
+    # 角色本来就是耳语风格：耳语是常态，不再额外放轻
+    assert segment_level(seg("晚安。", style="耳语"), base_style="耳语般轻柔") == 0
+    assert group_level([seg("好呀好呀，那就这么说定了。"), seg("嘘。", style="耳语")]) == 0  # 放轻的只占一小部分
+    assert group_level([seg("嘘。"), seg("其实我也偷偷吃过好几次呢。", style="耳语")]) == WHISPER_DB
+
+
+def test_render_keeps_messages_equally_loud_unless_whispered(pipeline):
+    b = TTSBinding(engine="fake", voice_id="tone_a")
+    script = SpeechScript(segments=[seg("先说一句正常的话。", part=0), seg("再说一句正常的话。", part=1),
+                                    seg("这一句要小声说。", part=2, style="耳语，凑近了说")])
+    levels, infos = [], []
+    for i in range(3):
+        wav, info = pipeline.tts.render(script, b, part=i)
+        x, sr = read_wav(wav)
+        levels.append(loudness(x, sr))
+        infos.append(info)
+    assert levels[0] == pytest.approx(TARGET_LUFS, abs=0.2) and levels[1] == pytest.approx(levels[0], abs=0.2)
+    assert levels[2] == pytest.approx(TARGET_LUFS + WHISPER_DB, abs=0.2)
+    assert infos[2].segments[0].level_db == pytest.approx(WHISPER_DB, abs=0.2)
+    assert any("耳语" in n for n in infos[2].notes) and not any("耳语" in n for n in infos[0].notes)
+    # 整份合成（导出）：正常的消息在目标响度，耳语那条仍然轻 6 dB
+    wav, info = pipeline.tts.render(script, b)
+    assert [s.level_db for s in info.segments] == [0, 0, pytest.approx(WHISPER_DB, abs=0.2)]
 
 
 # ---------------------------------------------------------------- 引擎清单与启停（真实子进程）

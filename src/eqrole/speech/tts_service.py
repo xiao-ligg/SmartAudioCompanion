@@ -1,7 +1,8 @@
 """TTS 服务入口：引擎信息、TTS 绑定校验、按配音脚本渲染（适配器 + 后处理）。
 
 渲染流程：适配器按引擎能力将导演段组成合成请求，保留组内自然停顿。
-每组去首尾静音、重采样、按需变速、淡入淡出。拼接后统一调整响度与峰值，输出 WAV。
+每组去首尾静音、重采样、按需变速、淡入淡出。然后按积分响度（LUFS）统一音量：通常整条一起归一，
+只有明确要求耳语、压低声音的组单独放轻（见 levels.py）；最后加停顿拼接、限幅，输出 WAV。
 不做任何静默回退：实例绑定了哪个引擎就只用哪个，引擎不可用直接报错。
 """
 
@@ -24,8 +25,9 @@ from .base import TTSError
 from .engines.adapters import ADAPTERS
 from .engines.base import CuedSegment, EngineAdapter, common_dropped
 from .engines.registry import EngineRegistry
-from .postprocess import (fade, gain_db, peak_limit, resample_hq, rms_normalize, silence, time_stretch, to_mono,
-                          trim_silence)
+from .levels import group_level, level_name
+from .postprocess import (TARGET_LUFS, fade, gain_db, level_gains, loudness, peak_limit, resample_hq, silence,
+                          time_stretch, to_mono, trim_silence)
 from .supervisor import Supervisor
 
 PART_GAP_MS = 450  # 整份合成（导出、短剧）时消息之间的间隔
@@ -121,26 +123,23 @@ class TTSService:
         segments, cued = self.cued_segments(script, e.id, part)
         if not segments:
             raise TTSError(f"配音脚本里没有第 {(part or 0) + 1} 条消息")
-        pieces: list[np.ndarray] = []
+        audio: list[np.ndarray] = []  # 每次合成的音频（未调音量）
+        plan: list[tuple[int, int, float]] = []  # (所属消息, 组后停顿 ms, 放轻程度 dB)
         segs: list[SegmentRender] = []
         dropped: list[str] = []
         infer_total = 0
         lease = self.supervisor.lifecycle if e.worker else nullcontext()
         with lease, self._locks[e.worker or e.id]:
             self.ensure_engine(e.id)
-            segs_part = segments[0].part
             for group in adapter.groups(segments, binding, manual=script.director == "user"):
-                if pieces and group[0].part != segs_part:
-                    pieces.append(silence(sr, PART_GAP_MS))  # 整份合成时，消息之间留一点间隔
-                segs_part = group[0].part
                 sa = adapter.synthesize_group(group, voice, binding)
                 x = trim_silence(to_mono(sa.samples), sa.sr)
                 x = resample_hq(x, sa.sr, sr)
                 rate = binding.base_speed * group[0].speed
                 if not sa.native_speed:
                     x = time_stretch(x, sr, rate)
-                x = fade(x, sr)
-                pieces += [x, silence(sr, group[-1].pause_after_ms)]
+                audio.append(fade(x, sr))
+                plan.append((group[0].part, group[-1].pause_after_ms, group_level(group, binding.base_style)))
                 segs.append(SegmentRender(text="".join(seg.text for seg in group), duration_s=round(len(x) / sr, 3), infer_ms=sa.infer_ms,
                                           native_speed=sa.native_speed, request=sa.request))
                 dropped += [d for d in sa.dropped if d not in dropped]
@@ -149,14 +148,26 @@ class TTSService:
                 infer_total += sa.infer_ms
             if e.worker:
                 self.supervisor.touch(e.worker)
+        gains = level_gains(audio, [lv for _, _, lv in plan], sr)
+        pieces: list[np.ndarray] = []
+        quiet_notes: list[str] = []
+        for k, (x, gain, (part_no, pause_ms, lv)) in enumerate(zip(audio, gains, plan)):
+            if k and part_no != plan[k - 1][0]:
+                pieces.append(silence(sr, PART_GAP_MS))  # 整份合成时，消息之间留一点间隔
+            pieces += [gain_db(x, gain), silence(sr, pause_ms)]
+            if lv < 0 and len(x):
+                rel = round(loudness(x, sr) + gain - TARGET_LUFS, 1)
+                segs[k].level_db = rel
+                quiet_notes.append(f"第 {k + 1} 次合成按{level_name(lv)}处理，比正常轻 {-rel:g} dB")
         joined = np.concatenate(pieces) if pieces else np.zeros(0, np.float32)
-        y = peak_limit(gain_db(rms_normalize(joined), binding.volume_db))
+        y = peak_limit(gain_db(joined, binding.volume_db), sr)
         duration = len(y) / sr
         info = RenderInfo(engine=e.id, voice_id=voice.id, sample_rate=sr, duration_s=round(duration, 3),
                           infer_ms=infer_total, rtf=round(infer_total / 1000 / duration, 3) if duration else 0.0,
                           segments=segs, dropped=dropped)
         if len(segs) < len(segments):
             info.notes.append(f"{len(segments)} 个导演段合为 {len(segs)} 次连续合成")
+        info.notes += quiet_notes
         if adapter.caps.prep:
             info.notes.append(f"{cued}/{len(segments)} 段使用了配音输入转换（{adapter.caps.prep}）" if cued
                               else "没有可用的配音输入转换，按导演标注直接映射")

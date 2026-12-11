@@ -175,6 +175,7 @@ class SegmentRender(BaseModel):
     infer_ms: int = 0
     native_speed: bool = False
     request: dict[str, Any] = {}  # 发给引擎的关键参数（用于合成诊断）
+    level_db: float = 0.0  # 相对正常响度的音量（只有要求耳语、压低声音的组才不为 0）
 
 
 class RenderInfo(BaseModel):
