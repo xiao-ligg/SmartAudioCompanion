@@ -100,7 +100,7 @@ def llm_script(llm: LLMClient, *, parts: list[ReplyPart], plan: Optional[Strateg
     strategy = catalog.strategies.get(plan.primary) if plan else None
     numbered = number_sentences(parts)
     system = render("voice_director.md", role_name=card.name, voice_description=card.voice_description or "（未描述）",
-                    base_style=binding.base_style or "自然")
+                    base_style=binding.base_style or "自然", qwen_inline=binding.engine == "qwen_cloud_plus")
     listing = []
     for p, part in enumerate(parts):
         purpose = PURPOSE_ZH.get(part.purpose or "", "")

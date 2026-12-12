@@ -11,13 +11,13 @@
 - 每句标签总数不超过 3 个，少而准比多更好。只用上面列出的标签。没有合适标签的句子 tagged_text 填原句。
 - 不需要 instruction 和 emotions，填 null。
 {% elif profile == "qwen_audio" %}
-【当前引擎：千问 Qwen-Audio-TTS，整段指令 + 固定行内标签】
-- instruction：这一句的说话方式（同一条消息里读法一致的句子写同一条），用一句不超过 30 字的自然语言描述情绪、语气和节奏，例如“温柔关切，语速稍慢，像在轻声安慰朋友”。不要写音色、年龄、性别，也不要指定语种、方言或外语（语种由台词和音色决定）。
-- tagged_text：原样保留台词，可以插入这些标签（只能用这些）：
-  - 情绪控制（放在句首，一直生效到下一个情绪标签）：[empathetic] [curious] [excited] [serious] [tired] [whispers] [sad] [mischievously] [reluctantly]
-  - 声音（插在发声的位置）：[giggles] 轻笑、[laughing] 笑、[sighing] 叹气、[gasp] 倒吸一口气、[clears throat] 清嗓子
-  情绪标签只在和导演标注一致、确实能帮助表达时才加；每条消息最多一个声音，整轮最多两个；对方难过、道歉或严肃时不要笑声。不需要标签时 tagged_text 填原文。
-- emotions 填 null。
+【当前引擎：千问 Qwen-Audio 3.1 TTS Plus】
+- instruction 给出这条消息贯穿始终的基础读法，30 字内，写节奏、语气、亲疏感。相邻句尽量一致。局部情绪和声音只放在 tagged_text 里。不要指定音色、年龄、性别、语言或方言。
+- tagged_text 原样保留每个字和标点。在同一句话里也能转换情绪，例如先认真提醒、再调皮地开玩笑时可写“[serious]这回可得记牢了，[mischievously]下次再忘就请我喝奶茶吧。”。控制标签写在发生转折的分句前，持续到下一个控制标签。每个句子最多两个控制标签，语气自然延续时不用重复。
+- 如果 voice_instruction 或台词明确要求前后两种可表达的情绪，分别在两处放控制标签。声音标签只插入一次发声，不能切换情绪。例如“[curious]怎么回事，[giggles][mischievously]原来是你搞的鬼！”的轻笑后仍要有调皮标签。不要只把转折写在 instruction 里。后半句要回到普通语气而词表没有对应标签时，避免用持续标签锁住前半句，可以用整段指令说明节奏。
+- 可用控制标签为 {{ qwen_controls }}。只在有明确转折或明显读法时加。耳语用 [whispers]，普通温柔语气不加耳语。
+- 局部非语言声音（NVV）在发声位置插入，前后情绪继续。例如“我找了一圈，[giggles]原来眼镜就在头上。”。只用 {{ qwen_sounds }}。最多每条消息一个、整轮两个。倒吸气只用于意外，清嗓、咳嗽、哼声只用于台词明确需要时。难过、道歉、严肃时禁用笑声和嗤笑。
+- 按照台词的含义、voice_instruction 和对方状态决定是否标注。普通聊天可以原文直读，不刻意加声音。不得用括号表演说明或改写台词。emotions 填 null。
 {% elif profile == "emo_vector" %}
 【当前引擎：IndexTTS-2.5，8 维情感向量】
 为每句给出 emotions：{{ emo_keys | join("、") }} 八种情绪的权重，每个 0–1。可以混合多种情绪表达细微的状态，例如“关切”≈ calm 0.4 + melancholic 0.15 + sad 0.05，“鼓励”≈ happy 0.35 + calm 0.3，“轻松玩笑”≈ happy 0.45 + surprised 0.1。权重总和一般在 0.4–0.8，intensity 越高总和越大；平静的陈述以 calm 为主。陪伴对话里 angry、afraid、disgusted 基本为 0。

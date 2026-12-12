@@ -151,7 +151,9 @@ function fillEngineDependent() {
 
 function fillVoiceInfo() {
   const v = currentEngine()?.voices.find((x) => x.id === $("#c-voice").value);
-  $("#c-voice-info").textContent = v ? (v.description || "") : "该引擎没有可用的音色";
+  const cloneHint = currentEngine()?.id === "qwen_cloud_plus" && v?.kind === "library"
+    ? "首次使用会将此音色的参考录音发给百炼复刻。" : "";
+  $("#c-voice-info").textContent = v ? [v.description, cloneHint].filter(Boolean).join(" ") : "该引擎没有可用的音色";
 }
 
 function ttsBinding() {

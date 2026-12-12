@@ -44,6 +44,7 @@ from ..director import VoiceDirector
 from ..director.rules import plain_script
 from ..schemas import PartAudio, SpeechScript, TTSBinding
 from ..speech.prep import EnginePrep
+from ..speech.prep.qwen_audio import prepare_qwen
 from ..speech.base import ASRProvider, SERProvider, TTSError, build_asr, build_ser
 from ..speech.tts_service import TTSService
 from ..store import Store, new_id
@@ -650,6 +651,8 @@ class Pipeline:
             except Exception as e:  # noqa: BLE001 - 转换失败不影响合成
                 log.warning("配音输入转换失败：%s", e)
             script.notes.append(f"导演与配音输入转换共耗时 {int((time.perf_counter() - t0) * 1000)}ms")
+        if profile == "qwen_audio":
+            script = prepare_qwen(script, inst.tts.engine, variant.plan.primary if variant.plan else "")
         self.store.update_variant_script(variant.id, script)
         return script
 
@@ -705,15 +708,22 @@ class Pipeline:
         from ..director.validate import ScriptInvalid, validate_script
 
         edited = script is not None
+        qwen_audio = self._prep_profile(inst) == "qwen_audio"
         if edited:
             try:
                 script = self.director.check_user_script(script.model_copy(update={"cues": None}), bubbles, strategy)
             except ScriptInvalid as e:
                 raise PipelineError(f"配音脚本不合法：{e}") from e
-            script = self._prep_script(inst, turn, v, script)  # 用户改了读法，引擎输入按新标注重新生成
+            if not (qwen_audio and all(s.inline_text is not None for s in script.segments)):
+                script = self._prep_script(inst, turn, v, script)
         else:
             # 历史脚本可能丢掉了段间空格；重合成时按原台词恢复。
             script = validate_script(self.get_script(variant_id), bubbles, strategy=strategy)
+        if qwen_audio:
+            try:
+                script = prepare_qwen(script, inst.tts.engine, strategy)
+            except ScriptInvalid as e:
+                raise PipelineError(str(e)) from e
         targets = [part] if part is not None else list(range(len(bubbles)))
         infos = []
         for i in targets:

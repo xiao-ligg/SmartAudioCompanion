@@ -24,7 +24,8 @@ export function capsText(caps) {
   if (caps.native_speed) parts.push("原生语速");
   if (caps.nonverbal?.length) parts.push("非语言声音");
   if (caps.emphasis) parts.push("强调");
-  parts.push(caps.voice_kind === "preset" ? "预设音色" : "参考音频克隆");
+  const voiceKinds = {preset: "预设音色", library: "参考音频克隆", mixed: "预设音色和参考音频克隆"};
+  parts.push(voiceKinds[caps.voice_kind] || "参考音频克隆");
   return parts.join(" · ");
 }
 export const MEMORY_MODE_ZH = { layered: "分层记忆", window: "仅最近原文" };

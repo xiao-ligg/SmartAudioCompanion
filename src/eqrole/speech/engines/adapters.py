@@ -8,10 +8,13 @@ import time
 
 import httpx
 
-from ...schemas import SpeechSegment
+from ...schemas import SegmentCue, SpeechSegment
 from ..base import TTSError
-from ..prep.profiles import EMO_KEYS, normalize_emo
-from .base import EngineAdapter, EngineCaps, SegmentAudio, WorkerAdapter, common_dropped, cue_of, decode_audio
+from ..levels import segment_level
+from ..prep.profiles import EMO_KEYS, QA_CONTROL, TAG, normalize_emo
+from ..prep.qwen_audio import QA_NONVERBAL, delivery_text, leading_control, transition_tag
+from .qwen_enrollment import enrolled_voice
+from .base import CuedSegment, EngineAdapter, EngineCaps, SegmentAudio, WorkerAdapter, common_dropped, cue_of, decode_audio
 
 # IndexTTS-2.5 情感向量顺序：happy, angry, sad, afraid, disgusted, melancholic, surprised, calm
 EMO_VECTORS = {
@@ -38,8 +41,6 @@ FISH_STYLE_CUES = {"耳语": "whisper", "轻声": "low volume", "压低声音": 
                    "询问": "questioning tone", "好奇": "curious tone"}
 
 
-# Qwen-Audio-TTS：导演的通用非语言声音 → 官方副语言标签（没有对应的不加）
-QA_NONVERBAL = {"light_laugh": "[giggles]", "sigh": "[sighing]"}
 FLASH_TEXT_MAX = 600  # qwen3-tts-flash 单次请求的文字上限
 
 
@@ -229,24 +230,58 @@ class QwenCloudAdapter(EngineAdapter):
     def caps(self) -> EngineCaps:  # type: ignore[override]
         if self.audio_model:
             instruct = bool(self.options.get("instructions", True))
+            kind = "mixed" if self.model == "qwen-audio-3.1-tts-plus" else "preset"
             return EngineCaps(style="instruct" if instruct else "none", native_speed=True,
-                              nonverbal=tuple(QA_NONVERBAL), voice_kind="preset", prep="qwen_audio" if instruct else None)
+                              nonverbal=tuple(QA_NONVERBAL), voice_kind=kind, prep="qwen_audio" if instruct else None)
         supports_instruct = self.options.get("instructions", True) and "instruct" in self.model
         return EngineCaps(style="instruct" if supports_instruct else "none", voice_kind="preset")
+
+    def can_continue(self, previous, following, binding):
+        if not self.audio_model:
+            return super().can_continue(previous, following, binding)
+        if segment_level(previous, binding.base_style) != segment_level(following, binding.base_style):
+            return False
+        if round(abs(previous.emotion_intensity - following.emotion_intensity), 3) > 0.3:
+            return False
+        if leading_control(following):
+            return True
+        if previous.emotion != following.emotion:
+            return bool(transition_tag(following))
+        if any(tag in QA_CONTROL for tag in TAG.findall(delivery_text(previous))):
+            return False  # 后段没有接续标签时，不让前段的局部情绪泄漏
+        return self.instruction(previous, binding) == self.instruction(following, binding)
+
+    def synthesize_group(self, group, voice, binding):
+        if not self.audio_model or len(group) == 1:
+            return super().synthesize_group(group, voice, binding)
+
+        pieces = []
+        for i, seg in enumerate(group):
+            neighbor = group[i - 1] if i else group[1]
+            prefix = transition_tag(seg) if seg.emotion != neighbor.emotion else ""
+            pieces.append(prefix + delivery_text(seg))
+        text = "".join(seg.text for seg in group)
+        instructions = {self.instruction(seg, binding) for seg in group}
+        instruction = self.instruction(group[0], binding)
+        if len(instructions) > 1:
+            instruction = binding.base_style or "自然连贯地说话，随语意平缓转换语气"
+        cue = SegmentCue(source_text=text, tagged_text="".join(pieces), instruction=instruction)
+        combined = CuedSegment(**group[0].model_dump(exclude={"cue", "text", "nonverbal"}), text=text, cue=cue)
+        return self.synthesize_segment(combined, voice, binding)
 
     def synthesize_segment(self, seg, voice, binding):
         s = self.settings
         if not s or not s.dashscope_api_key:
             raise TTSError("未配置 DASHSCOPE_API_KEY，无法使用千问云端 TTS。")
         model = self.model
-        cue = cue_of(seg)
         if self.audio_model:
             base = s.qwen_audio_tts_base_url or s.dashscope_http_api_url
             url = f"{base.rstrip('/')}/services/audio/tts/SpeechSynthesizer"
-            text = cue.tagged_text if cue and cue.tagged_text else seg.text
-            if seg.nonverbal in QA_NONVERBAL and not (cue and cue.tagged_text):
-                text = QA_NONVERBAL[seg.nonverbal] + text
-            inp = {"text": text, "voice": voice.preset, **voice.params, "format": "wav", "sample_rate": 24000,
+            text = delivery_text(seg)
+            voice_id = voice.preset
+            if voice.kind == "library":
+                voice_id = enrolled_voice(voice, model, base, s.dashscope_api_key, self.http, s.runtime_path)
+            inp = {"text": text, "voice": voice_id, **voice.params, "format": "wav", "sample_rate": 24000,
                    "rate": round(max(0.5, min(2.0, binding.base_speed * seg.speed)), 3)}
             if self.caps.style == "instruct":
                 inp["instruction"] = self.instruction(seg, binding)

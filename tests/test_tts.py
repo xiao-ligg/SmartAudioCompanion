@@ -62,6 +62,60 @@ def test_cloud_speech_protocol(pipeline, engine, model, voice, path):
         assert audio.sr == 24000
 
 
+
+def test_plus_enrolls_library_voice_once_and_refreshes_changed_recording(pipeline):
+    from eqrole.speech.engines.qwen_enrollment import enrolled_voice
+
+    engine = "qwen_cloud_plus"
+    registry = pipeline.tts.registry
+    assert "qwen_cloud_audio_flash" not in registry.engines
+    assert {v["kind"] for v in registry.voice_options(engine)} == {"preset", "library"}
+    assert {v["kind"] for v in registry.voice_options("qwen_cloud")} == {"preset"}
+    adapter = pipeline.tts.adapter(engine)
+    ref = registry.resolve_voice(engine, "xiaozhou_f")
+    actions = []
+    voice_ids = []
+
+    def handle(req):
+        body = json.loads(req.content)
+        assert body["model"] == "voice-enrollment"
+        inp = body["input"]
+        actions.append(inp["action"])
+        if inp["action"] == "list_voice":
+            return httpx.Response(200, json={"output": {"voice_list": []}})
+        if inp["action"] == "create_voice":
+            assert inp["audio"].startswith("data:audio/wav;base64,")
+            voice_ids.append(f"{inp['target_model']}-{inp['prefix']}-id")
+            return httpx.Response(200, json={"output": {"voice_id": voice_ids[-1]}})
+        assert inp == {"action": "query_voice", "voice_id": voice_ids[-1]}
+        return httpx.Response(200, json={"output": {"status": status, "target_model": adapter.model}})
+
+    with httpx.Client(transport=httpx.MockTransport(handle)) as http:
+        args = (ref, adapter.model, "https://workspace.example/api/v1", "test", http, adapter.settings.runtime_path)
+        status = "UNDEPLOYED"
+        with pytest.raises(TTSError, match="UNDEPLOYED"):
+            enrolled_voice(*args)
+        status = "OK"
+        first = enrolled_voice(*args)
+        assert actions == ["list_voice", "create_voice", "query_voice", "query_voice"]
+        actions.clear()
+        assert enrolled_voice(*args) == first and not actions
+        ref.ref_audio.write_bytes(pcm16_to_wav(bytes(2400), 24000))
+        assert enrolled_voice(*args) != first
+        assert actions == ["list_voice", "create_voice", "query_voice"]
+
+
+@pytest.mark.parametrize("old_voice,plus_voice", [("xunanchuan_v3.1", "xunanchuan_v3.1"),
+                                                   ("longcheng_v3.1", "longanlingxin_v3.1")])
+def test_saved_flash_instances_use_plus(store, catalog, old_voice, plus_voice):
+    from eqrole.schemas import Instance
+    card = catalog.role("study_buddy")
+    old = TTSBinding(engine="qwen_cloud_audio_flash", voice_id=old_voice, base_speed=1.12)
+    store.create_instance(Instance(id="old-flash", card_id=card.id, card=card, label="历史实例", tts=old, canary="test"))
+    binding = store.get_instance("old-flash").tts
+    assert (binding.engine, binding.voice_id, binding.base_speed) == ("qwen_cloud_plus", plus_voice, 1.12)
+
+
 # ---------------------------------------------------------------- 导演：规则 / plain / 校验
 def test_split_sentences_is_lossless():
     for text in ["……嗯，好吧。那今晚先看错题？好！", SAY, "没有标点的一句话", "一。二。三。四。五。六。"]:

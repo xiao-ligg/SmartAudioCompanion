@@ -226,8 +226,13 @@ class Store:
         return inst
 
     def _instance_from_row(self, r: sqlite3.Row) -> Instance:
+        binding = TTSBinding.model_validate_json(r["tts"])
+        if binding.engine == "qwen_cloud_audio_flash":
+            binding.engine = "qwen_cloud_plus"
+            if binding.voice_id not in {"longanlingxin_v3.1", "longanhuan_v3.1", "xunanchuan_v3.1"}:
+                binding.voice_id = "longanlingxin_v3.1"
         return Instance(id=r["id"], card_id=r["card_id"], card=RoleCard.model_validate_json(r["card"]),
-                        label=r["label"], tts=TTSBinding.model_validate_json(r["tts"]),
+                        label=r["label"], tts=binding,
                         memory_mode=r["memory_mode"], scenario_id=r["scenario_id"],
                         tags=json.loads(r["tags"] or "[]"), canary=r["canary"] or "", created_at=r["created_at"],
                         last_active_at=r["last_active_at"], llm=_load(LLMBinding, r["llm"]) or LLMBinding())

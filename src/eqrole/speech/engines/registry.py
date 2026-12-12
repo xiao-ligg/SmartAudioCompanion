@@ -138,7 +138,7 @@ class EngineRegistry:
         out = [{"id": p["id"], "name": p.get("name", p["id"]), "kind": "preset", "group": p.get("group", ""),
                 "description": p.get("description", ""), "available": True} for p in e.presets]
         if e.library:
-            out += [{**v, "kind": "library"} for v in self.library.info()]
+            out += [{**v, "kind": "library", "group": "本地音色库"} for v in self.library.info()]
         return out
 
     def resolve_voice(self, engine_id: str, voice_id: str, *, require_ref: bool = True) -> VoiceRef:

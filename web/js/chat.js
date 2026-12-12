@@ -579,6 +579,27 @@ async function regenerate(t, v) {
   await endRequest(ok ? t.id : null);
 }
 
+function inlineEditor(g, cue, caps) {
+  const choices = (tags) => Object.entries(tags)
+    .map(([tag, name]) => `<option value="${esc(tag)}">${esc(name)}</option>`).join("");
+  const text = g.inline_text ?? cue?.tagged_text ?? g.text;
+  return `<label class="small">句中读法
+      <textarea rows="3" data-f="inline_text" spellcheck="false">${esc(text)}</textarea></label>
+    <div class="seg-grid">
+      <select aria-label="插入情绪" data-inline-tag><option value="">插入情绪</option>${choices(caps.inline_controls)}</select>
+      <select aria-label="插入非语言声音" data-inline-tag><option value="">插入声音</option>${choices(caps.inline_sounds)}</select>
+      <button type="button" class="btn ghost" data-clear-tags>清除标签</button>
+    </div>`;
+}
+
+function insertInlineTag(select) {
+  const field = select.closest(".seg-row").querySelector('[data-f="inline_text"]');
+  const pos = field.selectionStart;
+  field.setRangeText(`[${select.value}]`, pos, pos, "end");
+  select.value = "";
+  field.focus();
+}
+
 function scriptSection(v) {
   const inst = state.instance;
   const head = `<h4>配音脚本 <span class="kv">${esc(engineLabel(state.engines, inst.tts.engine))} · ${esc(inst.tts.voice_id)}（已锁定）</span></h4>`;
@@ -590,18 +611,21 @@ function scriptSection(v) {
   const emoOpts = (cur) => Object.entries(SPEECH_EMOTION_ZH).map(([k, n]) => `<option value="${k}" ${k === cur ? "selected" : ""}>${n}</option>`).join("");
   const nvOpts = (cur) => `<option value="">无</option>` + Object.entries(NONVERBAL_ZH)
     .map(([k, n]) => `<option value="${k}" ${k === cur ? "selected" : ""}>${n}</option>`).join("");
+  const caps = state.engines.find((e) => e.id === inst.tts.engine)?.caps;
+  const inline = Boolean(caps?.inline_controls);
   const multi = bubblesOf(v).length > 1;
   const rows = sc.segments.map((g, i) => `<div class="seg-row" data-seg="${i}">
       <div class="seg-text">${multi ? `<span class="chip">第 ${(g.part || 0) + 1} 条</span> ` : ""}${i + 1}. ${esc(g.text)}</div>
       <label class="small">风格<input data-f="style" maxlength="24" value="${esc(g.style)}"></label>
       <div class="seg-grid">
         <label class="small">情绪<select data-f="emotion">${emoOpts(g.emotion)}</select></label>
-        <label class="small">非语言<select data-f="nonverbal">${nvOpts(g.nonverbal)}</select></label>
+        ${inline ? "" : `<label class="small">非语言<select data-f="nonverbal">${nvOpts(g.nonverbal)}</select></label>`}
         <label class="small">停顿 ms<input data-f="pause_after_ms" type="number" min="0" max="1000" step="50" value="${g.pause_after_ms}"></label>
       </div>
       ${slider(`s-int-${i}`, "强度", 0, 0.6, g.emotion_intensity, 0.05, "emotion_intensity")}
       ${slider(`s-spd-${i}`, "语速", 0.85, 1.15, g.speed, 0.01, "speed")}
-      <label class="small">强调词（逗号分隔，最多 2 个）<input data-f="emphasis" value="${esc((g.emphasis || []).join("，"))}"></label>
+      ${inline ? inlineEditor(g, sc.cues?.items?.[i], caps) :
+        `<label class="small">强调词（逗号分隔，最多 2 个）<input data-f="emphasis" value="${esc((g.emphasis || []).join("，"))}"></label>`}
     </div>`).join("");
   const renders = (v.audio_parts || []).map((a) => a?.render).filter(Boolean);
   if (!renders.length && v.render) renders.push(v.render);
@@ -613,11 +637,11 @@ function scriptSection(v) {
       ${sc.cues.items.map((c, i) => `<li>${i + 1}. ${esc(c.tagged_text || c.instruction || (c.emo_weights ? Object.entries(c.emo_weights).filter(([, x]) => x > 0).map(([k, x]) => `${k} ${x}`).join("，") : "（用确定性映射）"))}
         ${c.instruction && c.tagged_text ? `<br><span class="muted">${esc(c.instruction)}</span>` : ""}</li>`).join("")}
       ${sc.cues.notes.map((n) => `<li class="muted">${esc(n)}</li>`).join("")}</ul></details>` : "";
-  const caps = state.engines.find((e) => e.id === inst.tts.engine)?.caps;
   return `<section>${head}
     <div class="small muted">导演：${esc(DIRECTOR_ZH[sc.director] || sc.director)} · 引擎能力：${esc(capsText(caps))}</div>
     ${sc.notes?.length ? `<details><summary class="small muted">校验记录 ${sc.notes.length}</summary><ul class="small">${sc.notes.map((n) => `<li>${esc(n)}</li>`).join("")}</ul></details>` : ""}
     ${cues}
+    ${inline ? '<div class="small muted">把光标放在转折或发声处，再选标签。保留原台词，每条消息最多插入一个声音。</div>' : ""}
     ${rows}
     <div class="btn-row"><button class="btn" id="btn-resynth">按脚本重新合成</button>
       ${renders.length ? `<button class="btn ghost" id="btn-play">播放当前</button>` : ""}</div>
@@ -778,7 +802,19 @@ function bindEvents() {
   $("#mic-toggle").addEventListener("click", toggleContinuous);
   bindPushToTalk();
   document.querySelectorAll(".tab").forEach((b) => b.addEventListener("click", () => switchTab(b.dataset.tab)));
+  $("#panel").addEventListener("change", (e) => {
+    if (e.target.matches("[data-inline-tag]") && e.target.value) insertInlineTag(e.target);
+  });
   $("#panel").addEventListener("click", (e) => {
+    const clear = e.target.closest("[data-clear-tags]");
+    if (clear) {
+      const row = clear.closest(".seg-row");
+      const v = selectedVariant(findTurn(state.selectedTurnId));
+      const field = row.querySelector('[data-f="inline_text"]');
+      field.value = v.speech_script.segments[Number(row.dataset.seg)].text;
+      field.focus();
+      return;
+    }
     const el = e.target.closest("[data-wrong]");
     if (el) markWrong(el.dataset.wrong);
   });

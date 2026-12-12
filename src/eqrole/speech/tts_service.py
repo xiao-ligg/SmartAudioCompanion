@@ -28,6 +28,7 @@ from .engines.registry import EngineRegistry
 from .levels import group_level, level_name
 from .postprocess import (TARGET_LUFS, fade, gain_db, level_gains, loudness, peak_limit, resample_hq, silence,
                           time_stretch, to_mono, trim_silence)
+from .prep.profiles import QA_CONTROL, QA_SOUNDS
 from .supervisor import Supervisor
 
 PART_GAP_MS = 450  # 整份合成（导出、短剧）时消息之间的间隔
@@ -71,8 +72,11 @@ class TTSService:
             statuses = list(pool.map(self.engine_status, (e.id for e in engines)))
         for e, status in zip(engines, statuses):
             w = self.registry.workers.get(e.worker) if e.worker else None
+            caps = self.adapter(e.id).caps.summary()
+            if caps["prep"] == "qwen_audio":
+                caps.update(inline_controls=QA_CONTROL, inline_sounds=QA_SOUNDS)
             out.append({"id": e.id, "name": e.name, "adapter": e.adapter, "worker": e.worker, "license": e.license,
-                        "description": e.description, "dev": e.dev, "caps": self.adapter(e.id).caps.summary(),
+                        "description": e.description, "dev": e.dev, "caps": caps,
                         "voices": self.registry.voice_options(e.id), "status": status,
                         "managed": bool(w and w.managed), "vram_gb": w.vram_gb if w else 0,
                         "url": w.url if w else None})

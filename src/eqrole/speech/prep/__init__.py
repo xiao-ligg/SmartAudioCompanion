@@ -28,7 +28,7 @@ from ...llm.client import LLMClient, chat_model
 from ...llm.prompts import render
 from ...schemas import (EngineCues, Perception, ReplyPart, RoleCard, SegmentCue, SpeechScript, SpeechSegment,
                         StrategyPlan, TTSBinding)
-from .profiles import EMO_KEYS, TagBudget, make_cue
+from .profiles import EMO_KEYS, QA_CONTROL, QA_SOUNDS, TagBudget, make_cue
 
 log = logging.getLogger(__name__)
 
@@ -112,8 +112,12 @@ class EnginePrep:
         data = {"role": card.name, "voice": card.voice_description or "", "base_style": binding.base_style,
                 "strategy": strategy, "user_state": perception.affect_hypothesis if perception else "",
                 "sentences": rows}
-        messages = [{"role": "system", "content": render("tts_prep.md", profile=profile, safety=strategy == "safety",
-                                                         emo_keys=EMO_KEYS)},
+        if profile == "qwen_audio":
+            data["voice_instruction"] = plan.voice_style.instruction if plan else ""
+        system = render("tts_prep.md", profile=profile, safety=strategy == "safety", emo_keys=EMO_KEYS,
+                        qwen_controls="、".join(f"[{k}] {v}" for k, v in QA_CONTROL.items()),
+                        qwen_sounds="、".join(f"[{k}] {v}" for k, v in QA_SOUNDS.items()))
+        messages = [{"role": "system", "content": system},
                     {"role": "user", "content": json.dumps(data, ensure_ascii=False)}]
         result = SentencePrep(engine=binding.engine, profile=profile, model=self.model, sentences=sentences,
                               cues=[None] * len(sentences))

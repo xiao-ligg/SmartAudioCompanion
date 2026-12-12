@@ -100,6 +100,7 @@ class SpeechSegment(BaseModel):
     speed: float = Field(1.0, ge=0.5, le=2.0)  # 相对实例基础语速
     pause_after_ms: int = Field(0, ge=0, le=5000)
     nonverbal: Optional[NonVerbal] = None  # 段前的非语言声音
+    inline_text: Optional[str] = None  # 手动指定的 Plus 行内读法，只有原台词和受支持的标签
     emphasis: list[str] = []
     part: int = Field(0, ge=0)  # 属于第几条回复（多条回复各自成段、各自合成）
 

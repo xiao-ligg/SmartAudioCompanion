@@ -25,11 +25,12 @@ FISH_SOUNDS = {"chuckling", "laughing", "sigh", "inhale", "exhale", "clear throa
 FISH_MODIFIERS = ("slightly ", "very ")
 
 # ---- Qwen-Audio-TTS 3.x：固定词表。控制标签一直生效到下一个控制标签；副语言标签在插入处发声
-QA_CONTROL = {"empathetic", "curious", "excited", "serious", "tired", "whispers", "sad", "mischievously",
-              "reluctantly"}
-QA_SOUNDS = {"giggles", "laughing", "sighing", "gasp", "clears throat"}
+QA_CONTROL = {"empathetic": "共情", "curious": "好奇", "excited": "兴奋", "serious": "认真", "tired": "疲惫",
+              "whispers": "耳语", "sad": "低落", "mischievously": "调皮", "reluctantly": "不情愿", "amazed": "惊讶"}
+QA_SOUNDS = {"giggles": "轻笑", "laughing": "笑出声", "sighing": "叹气", "gasp": "倒吸气",
+             "clears throat": "清嗓", "cough": "咳嗽", "snorts": "哼声"}
 
-LAUGHS = {"chuckling", "laughing", "giggles"}
+LAUGHS = {"chuckling", "laughing", "giggles", "snorts"}
 MAX_SOUNDS_PER_PART, MAX_SOUNDS = 1, 2
 
 # ---- IndexTTS 情感向量的维度顺序（官方要求的顺序，不能变）
@@ -98,6 +99,7 @@ def clean_tagged(profile: str, seg: SpeechSegment, tagged: Optional[str], *, str
     out: list[str] = []
     pos = 0
     emotions = 0
+    somber = seg.emotion in SOMBER
     emphasis_left = max(1, len(re.findall(r"[。！？!?…]+", seg.text)))  # 每句最多强调一处
     for m in TAG.finditer(tagged):
         out.append(tagged[pos:m.start()])
@@ -108,7 +110,7 @@ def clean_tagged(profile: str, seg: SpeechSegment, tagged: Optional[str], *, str
             notes.append(f"去掉了词表外的标签 [{tag}]")
             continue
         if kind == "sound":
-            if strategy == "safety" or (tag in LAUGHS and seg.emotion in SOMBER):
+            if strategy == "safety" or (tag in LAUGHS and somber):
                 notes.append(f"去掉了不合时宜的 [{tag}]")
                 continue
             if not budget.take(seg.part):
@@ -121,6 +123,8 @@ def clean_tagged(profile: str, seg: SpeechSegment, tagged: Optional[str], *, str
             emphasis_left -= 1
         if kind == "emotion":
             emotions += 1
+            if profile == "qwen_audio":
+                somber = seg.emotion in SOMBER or tag in {"serious", "sad", "empathetic"}
             if strategy == "safety" and tag not in ("calm", "empathetic", "soft tone", "slightly calm"):
                 notes.append(f"安全话题下去掉了情绪标签 [{tag}]")
                 continue
@@ -128,7 +132,8 @@ def clean_tagged(profile: str, seg: SpeechSegment, tagged: Optional[str], *, str
     out.append(tagged[pos:])
     text = "".join(out)
     sentences = max(1, len(re.findall(r"[。！？!?…]+", seg.text)))
-    if emotions > sentences + 1 or len(TAG.findall(text)) > 3 * sentences:
+    max_controls = 2 * sentences if profile == "qwen_audio" else sentences + 1
+    if emotions > max_controls or len(TAG.findall(text)) > 3 * sentences:
         return None, ["标签过多，已弃用"]
     return text, notes
 

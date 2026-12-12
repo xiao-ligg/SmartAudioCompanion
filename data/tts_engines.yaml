@@ -168,10 +168,11 @@ engines:
     name: 千问 Qwen-Audio 3.1 TTS Plus
     adapter: qwen_cloud
     worker: null
-    description: 高表现力：每段自然语言指令 + 行内情绪与副语言标签（轻笑、叹气等），原生语速；4 个官方音色，另可用方言提示（粤语等）。
+    description: 高表现力：每段自然语言指令 + 行内情绪与副语言标签（轻笑、叹气等），原生语速；本地音色库复刻和 4 个官方音色，另可用方言提示（粤语等）。
     license: 阿里云百炼（按量计费）
     options: {model: qwen-audio-3.1-tts-plus, instructions: true}
     voices:
+      library: true
       presets:
         - {id: longanlingxin_v3.1, name: 龙安灵心 · 温暖陪伴女声, group: 普通话, description: longanlingxin_v3.1}
         - {id: longanhuan_v3.1, name: 龙安欢 · 活泼女声, group: 普通话, description: longanhuan_v3.1}
@@ -184,53 +185,6 @@ engines:
         - {id: nanchuan_ne, name: 许南川 · 东北话, group: 方言, description: xunanchuan_v3.1 + 方言提示 zh-ne（模型会把用词转成方言口语，建议先试听）, preset: xunanchuan_v3.1, params: {language_hints: [zh-ne]}}
         - {id: anhuan_sh, name: 龙安欢 · 上海话, group: 方言, description: longanhuan_v3.1 + 方言提示 zh-sh（模型会把用词转成方言口语，建议先试听）, preset: longanhuan_v3.1, params: {language_hints: [zh-sh]}}
     user_voice: longanhuan_v3.1
-  qwen_cloud_audio_flash:
-    name: 千问 Qwen-Audio 3.1 TTS Flash
-    adapter: qwen_cloud
-    worker: null
-    description: 与 Plus 同样支持每段指令和行内标签，按 token 计费、更便宜；音色多，覆盖陪伴、播讲、童声和口音。
-    license: 阿里云百炼（按量计费）
-    options: {model: qwen-audio-3.1-tts-flash, instructions: true}
-    voices:
-      presets:
-        - {id: longanlingxin_v3.1, name: 龙安灵心 · 温暖陪伴, group: 陪伴女声, description: longanlingxin_v3.1}
-        - {id: longanhuan_v3.1, name: 龙安欢 · 活泼, group: 陪伴女声, description: longanhuan_v3.1}
-        - {id: yuxiaoyun_v3.1, name: 于小云 · 元气亲切, group: 陪伴女声, description: yuxiaoyun_v3.1}
-        - {id: qiaoxiaojiao_v3.1, name: 活泼可爱, group: 陪伴女声, description: qiaoxiaojiao_v3.1}
-        - {id: wenhuaiqing_v3.1, name: 清澈柔和, group: 陪伴女声, description: wenhuaiqing_v3.1}
-        - {id: xieshurou_v3.1, name: 温柔知性, group: 陪伴女声, description: xieshurou_v3.1}
-        - {id: anruorou_v3.1, name: 气声、知性, group: 陪伴女声, description: anruorou_v3.1}
-        - {id: yeqinghe_v3.1, name: 温暖柔和, group: 陪伴女声, description: yeqinghe_v3.1}
-        - {id: longyan_v3.1, name: 温暖亲切, group: 陪伴女声, description: longyan_v3.1}
-        - {id: longfeifei_v3.1, name: 甜美, group: 陪伴女声, description: longfeifei_v3.1}
-        - {id: longwan_v3.1, name: 温柔细腻, group: 陪伴女声, description: longwan_v3.1}
-        - {id: longxing_v3.1, name: 邻家女孩, group: 陪伴女声, description: longxing_v3.1}
-        - {id: longyuan_v3.1, name: 温暖治愈, group: 陪伴女声, description: longyuan_v3.1}
-        - {id: xunanchuan_v3.1, name: 许南川, group: 陪伴男声, description: xunanchuan_v3.1}
-        - {id: anmingyuan_v3.1, name: 清朗自然, group: 陪伴男声, description: anmingyuan_v3.1}
-        - {id: huozhuoshi_v3.1, name: 清亮, group: 陪伴男声, description: huozhuoshi_v3.1}
-        - {id: longcheng_v3.1, name: 聪慧、有磁性, group: 陪伴男声, description: longcheng_v3.1}
-        - {id: longze_v3.1, name: 温暖元气, group: 陪伴男声, description: longze_v3.1}
-        - {id: longshao_v3.1, name: 积极阳光, group: 陪伴男声, description: longshao_v3.1}
-        - {id: longanyang_v3.1, name: 阳光大男孩, group: 陪伴男声, description: longanyang_v3.1}
-        - {id: longtian_v3.1, name: 磁性理性, group: 陪伴男声, description: longtian_v3.1}
-        - {id: longxiaocheng_v3.1, name: 低沉磁性, group: 陪伴男声, description: longxiaocheng_v3.1}
-        - {id: longhao_v3.1, name: 略带忧郁, group: 陪伴男声, description: longhao_v3.1}
-        - {id: longanzhi_v3.1, name: 睿智成熟, group: 陪伴男声, description: longanzhi_v3.1}
-        - {id: longsanshu_v3.1, name: 沉稳有质感, group: 陪伴男声, description: longsanshu_v3.1}
-        - {id: longjing_v3.1, name: 新闻女声, group: 播讲, description: longjing_v3.1}
-        - {id: longshu_v3.1, name: 沉稳新闻男声, group: 播讲, description: longshu_v3.1}
-        - {id: longyue_v3.1, name: 温暖磁性的有声书女声, group: 播讲, description: longyue_v3.1}
-        - {id: longnan_v3.1, name: 睿智的有声书男声, group: 播讲, description: longnan_v3.1}
-        - {id: libai_v3.1, name: 古诗吟诵, group: 播讲, description: libai_v3.1}
-        - {id: longke_v3.1, name: 童声, group: 童声, description: longke_v3.1}
-        - {id: longniuniu_v3.1, name: 阳光男孩, group: 童声, description: longniuniu_v3.1}
-        - {id: longling_v3.1, name: 稚气女孩, group: 童声, description: longling_v3.1}
-        - {id: longlaotie_v3.1, name: 东北老铁 · 直爽, group: 口音与角色, description: longlaotie_v3.1}
-        - {id: andi_v3.1, name: ABC 口音, group: 口音与角色, description: andi_v3.1}
-        - {id: loongbella_v3.1, name: 干练知性 · 中英双语, group: 口音与角色, description: loongbella_v3.1}
-        - {id: longanyuanfei_v3.1, name: 傲娇贵妃, group: 口音与角色, description: longanyuanfei_v3.1}
-    user_voice: anmingyuan_v3.1
   fake:
     name: 测试引擎（假音频）
     adapter: generic

@@ -337,3 +337,86 @@ def test_sentence_prep_attaches_to_director_segments():
     odd = SpeechScript(segments=[SpeechSegment(text="一整天", part=0), SpeechSegment(text="啊。先歇会儿。", part=0),
                                  SpeechSegment(text="明天再整理吧？", part=1)])
     assert EnginePrep.attach(odd, prep).cues is None
+
+
+def test_plus_director_inline_controls_and_manual_replay(pipeline, fakes):
+    import httpx
+
+    from eqrole.agent.pipeline import PipelineError
+
+    text = "我找了半天，原来就在手里。"
+    tagged = "[curious]我找了半天，[mischievously][giggles]原来就在手里。"
+    binding = TTSBinding(engine="qwen_cloud_plus", voice_id="longanlingxin_v3.1")
+    pipeline.settings.dashscope_api_key = "test"
+    inst = pipeline.create_instance("study_buddy", tts=binding)
+    llm = fakes["llm"]
+    llm.director_hook = lambda _: {"groups": [{"sentences": [0], "emotion": "playful", "nonverbal": "sigh"}]}
+    llm.prep_hook = lambda _: {"items": [{"i": 0, "tagged_text": tagged, "instruction": "像朋友聊天"}]}
+    turn = pipeline.store.add_turn(Turn(id=new_id("t"), instance_id=inst.id, user_text="钥匙呢？", idx=0))
+    v = Variant(id=new_id("v"), turn_id=turn.id, reply_text=text)
+    pipeline.store.add_variant(v)
+    pipeline.store.select_variant(turn.id, v.id)
+    script = pipeline.get_script(v.id)
+    assert "自然分句" in llm.last("director")[0]["content"]
+    assert "[giggles]" in llm.last("tts_prep")[0]["content"]
+    assert script.cues.items[0].tagged_text == tagged
+    assert script.segments[0].text == text
+    sent = []
+
+    def handle(req):
+        if req.method == "GET":
+            return httpx.Response(200, content=fakes["workers"].tone("一二三", 24000))
+        sent.append(json.loads(req.content)["input"])
+        return httpx.Response(200, json={"output": {"audio": {"url": "https://media.example/test.wav"}}})
+
+    adapter = pipeline.tts.adapter(binding.engine)
+    with httpx.Client(transport=httpx.MockTransport(handle)) as adapter.http:
+        pipeline.synthesize(v.id)
+        assert len(sent) == 1 and sent[0]["text"] == tagged and sent[0]["instruction"] == "像朋友聊天"
+        before = len(llm.calls)
+        manual = "我找了半天，[sighing][serious]原来就在手里。"
+        script.segments[0].inline_text = manual
+        changed, _ = pipeline.synthesize(v.id, script)
+        assert changed.reply_text == text and sent[-1]["text"] == manual
+        pipeline.synthesize(v.id)
+        assert sent[-1]["text"] == manual and len(sent) == 3 and len(llm.calls) == before
+        for invalid in ("我找了半天，改写台词。", "[bad]" + text, "[giggles][sighing]" + text):
+            script.segments[0].inline_text = invalid
+            with pytest.raises(PipelineError, match="行内读法"):
+                pipeline.synthesize(v.id, script)
+        assert len(sent) == 3 and pipeline.get_script(v.id).segments[0].inline_text == manual
+
+
+def test_plus_merges_delivery_changes_and_preserves_boundaries(pipeline, monkeypatch):
+    adapter = pipeline.tts.adapter("qwen_cloud_plus")
+    binding = TTSBinding(engine="qwen_cloud_plus", voice_id="longanlingxin_v3.1")
+    first = CuedSegment(text="我刚想起来，", emotion="serious", style="认真")
+    second = CuedSegment(text="明天就放假啦！", emotion="happy", style="高兴", nonverbal="breath")
+    group = [first, second]
+    assert list(adapter.groups(group, binding, manual=False)) == [group]
+    monkeypatch.setattr(adapter, "synthesize_segment", lambda seg, *_: seg)
+    merged = adapter.synthesize_group(group, None, binding)
+    assert merged.cue.tagged_text == "[serious]我刚想起来，[excited][gasp]明天就放假啦！"
+    assert merged.text == first.text + second.text and merged.nonverbal is None
+    for override in ({"part": 1}, {"speed": 0.9}, {"style": "耳语"}, {"emotion_intensity": 0.7}):
+        pair = [first, second.model_copy(update=override)]
+        assert len(list(adapter.groups(pair, binding, manual=False))) == 2
+    first.pause_after_ms = 80
+    assert len(list(adapter.groups(group, binding, manual=True))) == 2
+
+
+def test_plus_voice_budget_and_safety():
+    from eqrole.speech.prep.qwen_audio import prepare_qwen
+
+    segs = [SpeechSegment(text="还在吗？", nonverbal="sigh"),
+            SpeechSegment(text="Hey, you there?", part=0),
+            SpeechSegment(text="好。", part=1, nonverbal="sigh"),
+            SpeechSegment(text="等一下。", part=2, nonverbal="breath")]
+    items = [SegmentCue(source_text=s.text, tagged_text=s.text) for s in segs]
+    items[1].tagged_text = "Hey,[gasp]you there?"
+    script = SpeechScript(segments=segs, cues=EngineCues(engine="qwen_cloud_plus", profile="qwen_audio", items=items))
+    out = prepare_qwen(script, "qwen_cloud_plus", "listen")
+    assert [c.tagged_text for c in out.cues.items] == ["还在吗？", "Hey, [gasp]you there?", "[sighing]好。", "等一下。"]
+    safe = prepare_qwen(script, "qwen_cloud_plus", "safety")
+    assert [c.tagged_text for c in safe.cues.items] == [s.text for s in segs]
+    assert not any(s.nonverbal for s in safe.segments)

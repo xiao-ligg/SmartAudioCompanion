@@ -56,9 +56,10 @@ WAV（统一 24kHz，每条消息一个）+ RenderInfo（引擎、各段时长�
 | `voxcpm2` | VoxCPM2 | 音色库参考音频克隆 | 文本前加 `(风格，语气，强度)` 描述，使用 reference 模式 | 后处理 | 不支持 | Apache-2.0 |
 | `fish_s2` | Fish Audio S2 Pro（GGUF） | 音色库参考音频克隆 | 行内英文标签：输入转换写的情绪、语气、停顿标签；没有时查固定表，如 `[soft caring tone]` | 后处理 | `[chuckling]` `[laughing]` `[sigh]` `[inhale]` `[exhale]` `[clear throat]`；强调词用 `[emphasis]` | Fish 研究许可（**仅限非商用**） |
 | `qwen_cloud` | 千问云端 qwen3-tts-flash | 48 个预设：普通话、童声、外籍口音、方言 | 不支持（Instruct 版已于 2026-10 下线），按文字设置 `language_type` | 后处理 | 不支持 | 百炼按量计费（该模型计划 2027-03-01 下线） |
-| `qwen_cloud_plus` | Qwen-Audio 3.1 TTS Plus | 4 个官方音色，另可加方言提示（`language_hints`，粤语、四川话等） | 每组一条 `instruction` + 行内情绪标签（固定词表） | **原生** `rate` | `[giggles]` `[laughing]` `[sighing]` `[gasp]` `[clears throat]` | 百炼按量计费 |
-| `qwen_cloud_audio_flash` | Qwen-Audio 3.1 TTS Flash | 37 个精选音色：陪伴、播讲、童声、口音 | 同 Plus | **原生** `rate` | 同 Plus | 百炼按 token 计费 |
+| `qwen_cloud_plus` | Qwen-Audio 3.1 TTS Plus | 本地音色库复刻、4 个官方音色，另可加方言提示（`language_hints`，粤语、四川话等） | 每组一条 `instruction` + 行内情绪标签（固定词表） | **原生** `rate` | `[giggles]` `[laughing]` `[sighing]` `[gasp]` `[clears throat]` `[cough]` `[snorts]` | 百炼按量计费 |
 | `fake` | 测试用假音频 | — | — | — | — | — |
+
+在新建实例时选择 Qwen-Audio 3.1 TTS Plus，即可选用本地音色库。首次合成会把该音色的参考录音发给百炼，注册到当前 Plus 模型。后续合成复用音色 ID。替换参考录音后，下次合成会按新的录音注册。系统音色可直接使用。
 
 导演段标记台词的表达变化。渲染器按适配器的实际控制参数决定合成次数，一组连续合成不会跨两条消息。Fish S2 Pro 可以把温和的转折、强调和非语言声音放在同一请求的对应词句前；强烈的情绪反差仍会分开。CustomVoice、VoxCPM2 和 Qwen-Audio 比较整段风格指令，IndexTTS 比较情感向量，克隆和无指令模型按情绪与节奏划分。自动导演给出的短间歇交给标点，400 毫秒及以上保留为明确留白。手动指定的正停顿和语速变化均保留。合成信息中的每一段对应一次实际请求。
 
@@ -89,9 +90,13 @@ WAV（统一 24kHz，每条消息一个）+ RenderInfo（引擎、各段时长�
 | 类型 | 引擎 | 生成什么 | 校验 |
 |---|---|---|---|
 | `fish_tags` | Fish S2 Pro | 在原文里插英文方括号标签：17 种情绪（可加 slightly / very）、语气（soft tone、whispering、low voice、emphasis）、停顿、非语言声音 | 去掉标签后必须与原文一致；只能用词表里的标签；每句标签有上限 |
-| `qwen_audio` | Qwen-Audio 3.1 Plus / Flash | 每段一条 30 字以内的自然语言 `instruction` + 官方固定词表的行内标签 | 同上；指令过风格过滤，英文台词不配中文指令 |
+| `qwen_audio` | Qwen-Audio 3.1 Plus | 每组一条基础读法 `instruction`，在句中插入情绪控制和非语言声音标签 | 仅允许指定标签，保留原台词和空格，过滤不合时宜的声音 |
 | `emo_vector` | IndexTTS-2.5 | 8 种情绪的权重，可以混合（如关切 = calm + melancholic） | 每维 0–1，愤怒、恐惧、反感压低；按官方 webui 的方式加权并把总和压到 0.8 |
 | `instruct` | Qwen3-TTS CustomVoice、VoxCPM2 | 每段一条自然语言风格描述 | 过风格过滤 |
+
+Plus 可以在同一条消息里连续合成不同语气，例如 `[serious]我以为钥匙丢了，[mischievously]结果它一直在口袋里。`。情绪标签作用到下一处控制标签，`[giggles]`、`[sighing]` 等非语言声音只在插入处发声。配音导演给出基础读法，输入转换负责标注分句转折和发声位置。消息边界、精确停顿、不同语速或响度需要分开合成。
+
+在高级模式的“配音脚本”里，把光标放在“句中读法”的目标位置，选择“插入情绪”或“插入声音”，再点“按脚本重新合成”。手动标签通过校验后直接用于合成。可点“清除标签”恢复原台词。
 
 非语言声音（轻笑、叹气、吸气等）由输入转换按语境决定位置，导演给的只是提示；每条消息最多 1 个、整轮最多 2 个，安全话题不加，难过、道歉、严肃时不用笑声。超出额度或不合时宜的声音直接去掉，其余部分照用。转换失败、或某段不合格时，该段按导演标注做确定性映射，`RenderInfo.notes` 会写明有几段用上了转换。用户在面板里改了脚本再合成时，会按新标注重新生成。qwen3-tts-flash 没有风格控制，不做转换。
 

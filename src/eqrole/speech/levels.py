@@ -26,7 +26,7 @@ WORDS = ((WHISPER_DB, re.compile(r"耳语|悄悄|悄声|气声|气音|whisper", 
 NEGATION = re.compile(r"不|别|勿|无需|无须|避免|\bno\b|\bnot\b|n't", re.I)
 TAG_LEVELS = {"whispering": WHISPER_DB, "whisper": WHISPER_DB, "whispers": WHISPER_DB, "low voice": LOW_DB}
 # 这些标签不改变说话方式（声音、强调、停顿），其余的语气 / 情绪标签会结束前面的耳语
-NEUTRAL_TAGS = FISH_SOUNDS | QA_SOUNDS | {"emphasis", "short pause", "pause", "chuckle"}
+NEUTRAL_TAGS = FISH_SOUNDS | set(QA_SOUNDS) | {"emphasis", "short pause", "pause", "chuckle"}
 QUIET_SHARE = 0.6  # 一组里放轻的文字至少占这么多，整组才按放轻处理
 
 
