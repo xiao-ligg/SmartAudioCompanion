@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 import logging
 import secrets
 import threading
@@ -423,7 +424,26 @@ class Pipeline:
         return decline_task(role, seed, use_card=first)
 
     # ------------------------------------------------------------ 感知（语音）
-    def _perceive_audio(self, turn_id: str, audio: bytes, timer: _Timer) -> tuple[str, VoiceEvidence, str]:
+    def _asr_context(self, inst: Instance) -> str:
+        """给语音识别的背景：角色名、情境和最近两轮对话，帮它认出人名和正在聊的术语。"""
+        name = inst.card.name
+        # 三个字的中文名，平时常只叫后两个字（林小舟 → 小舟）；写出来才认得出单叫名字的时候
+        alias = f"（{name[1:]}）" if re.fullmatch(r"[\u4e00-\u9fff]{3}", name) else ""
+        lines = [f"对话角色：{name}{alias}，{inst.card.identity}"]
+        scene = self.catalog.scenarios.get(inst.scenario_id) if inst.scenario_id else None
+        if scene is not None:
+            lines.append(f"情境：{scene.title}")
+        recent = [(t.user_text, v.reply_text if (v := t.selected_variant()) else "") for t in inst.turns[-2:]]
+        if recent:
+            lines.append("最近的对话：")
+            for user, reply in recent:
+                lines.append(f"用户：{user[:120]}")
+                if reply:
+                    lines.append(f"{inst.card.name}：{reply.replace(chr(10), '')[:160]}")
+        return "\n".join(lines)
+
+    def _perceive_audio(self, turn_id: str, audio: bytes, timer: _Timer,
+                        context: str = "") -> tuple[str, VoiceEvidence, str]:
         try:
             samples, sr = read_wav(audio)
         except AudioError as e:
@@ -442,7 +462,7 @@ class Pipeline:
             f_ser = ex.submit(ser.predict_file, path) if ser else None
             with timer("asr"):
                 try:
-                    asr_res = ex.submit(self.asr.transcribe, wav16).result()
+                    asr_res = ex.submit(self.asr.transcribe, wav16, context).result()
                 except Exception as e:  # noqa: BLE001
                     raise PipelineError(f"语音识别失败：{e}") from e
             if f_ser is not None:
@@ -469,7 +489,7 @@ class Pipeline:
 
         evidence, audio_name = None, None
         if audio:
-            text, evidence, audio_name = self._perceive_audio(turn_id, audio, timer)
+            text, evidence, audio_name = self._perceive_audio(turn_id, audio, timer, self._asr_context(inst))
         elif voice_hint is not None:
             evidence = evidence_from_hint(voice_hint)
         text, verdict = InputGuard.prepare((text or "").strip(), rules=self.settings.input_rules)

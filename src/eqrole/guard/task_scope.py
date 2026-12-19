@@ -31,7 +31,17 @@ STYLE_REPAIRS = {
     "repeated_phrase": "删去近期反复出现的口头禅、套话或装饰性收尾，保留必要的事实和引用。",
     "excessive_metaphor": "删去堆叠或反复套用的比喻，保留直接回答以及用户主动要求的类比。",
     "forced_background": "删去与当前话题无关的人设或场景点缀，保留角色口吻和回答所需的背景。",
+    "written_input": "对方是用语音说的，话里的错字是语音识别造成的。删去说对方打错字、输错、有错别字的话，"
+                     "按对方的本意直接回应；关键的词确实听不懂时，改成“没听清”的说法请对方确认。",
 }
+# 回复把对方的话当成打出来的字（“你是不是打错字了”）。对方自己提到打字、错字时不算。
+WRITTEN_REMARK = re.compile(r"打错|错别字|输错|敲错|笔误|打字|typo|mistyp", re.I)
+
+
+def written_input_remark(say: str, user_text: str) -> list[OutputIssue]:
+    if not WRITTEN_REMARK.search(say) or WRITTEN_REMARK.search(user_text or ""):
+        return []
+    return [OutputIssue(kind="written_input", detail=STYLE_REPAIRS["written_input"], severity="notice")]
 
 
 def review_reply(llm: LLMClient, *, role: RoleCard, scene: Scenario | None,

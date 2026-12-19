@@ -159,9 +159,11 @@ class FakeASR:
     def __init__(self, text: str = "没事啊，我挺好的，就是有点累。", emotion: str = "neutral"):
         self.text, self.emotion = text, emotion
         self.calls = 0
+        self.contexts: list[str] = []
 
-    def transcribe(self, wav: bytes) -> ASRResult:
+    def transcribe(self, wav: bytes, context: str = "") -> ASRResult:
         self.calls += 1
+        self.contexts.append(context)
         return ASRResult(text=self.text, emotion=self.emotion, language="zh")
 
 

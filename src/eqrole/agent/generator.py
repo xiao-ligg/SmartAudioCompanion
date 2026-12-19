@@ -18,7 +18,7 @@ from ..cards import Catalog
 from ..guard.output_guard import (BUILTIN_LINES, CODE_STATEMENT, DEFAULT_FALLBACKS, check_output, choose_fallback,
                                   fallback_category, finalize_note, rewrite_feedback, spoken_len, worst)
 from ..guard.speakable import make_speakable
-from ..guard.task_scope import STYLE_REPAIRS
+from ..guard.task_scope import STYLE_REPAIRS, written_input_remark
 from ..llm.client import ContentBlocked, LLMClient, LLMError, LLMUnavailable, chat_model
 from ..llm.prompts import history_messages, render
 from ..llm.routing import is_gemini
@@ -27,6 +27,7 @@ from ..schemas import GuardReport, InputVerdict, OutputIssue, ReplyPart, RoleCar
 SOFT_KINDS = {"too_long", "unspeakable", "format"}  # 最后一次仍有这些问题时直接截断 / 接受，不兜底
 MAX_CHARS = {"short": 100, "medium": 170}
 MAX_PARTS = 3  # 一轮最多几条消息（几个对话框）
+SPLIT_CHARS = (60, 120)  # 适度分条：总长不到 60 字只发 1 条，不到 120 字最多 2 条
 SINGLE_PART_SCOPES = ("decline", "clarify")  # 婉拒、澄清只说一条
 log = logging.getLogger(__name__)
 
@@ -224,6 +225,26 @@ def truncate_speech(text: str, max_chars: int) -> str:
     return head.rstrip("，、；,; ") + ("." if latin else "。")
 
 
+def _join(a: str, b: str) -> str:
+    a, b = a.rstrip(), b.lstrip()
+    if not re.search(r"[。！？!?…~～.,，;；:：、”’」』）)\"']$", a):
+        a += "." if re.search(r"[A-Za-z0-9]$", a) else "。"
+    return a + (" " if re.search(r"[.!?,;:]$", a) and re.match(r"[A-Za-z0-9\"']", b) else "") + b
+
+
+def moderate_parts(parts: list[ReplyPart]) -> list[ReplyPart]:
+    """适度分条：总长较短时合并。每次合并总长最短的相邻两条，目的取较长那条的。"""
+    total = sum(spoken_len(p.say) for p in parts)
+    allowed = 1 if total < SPLIT_CHARS[0] else 2 if total < SPLIT_CHARS[1] else MAX_PARTS
+    parts = list(parts)
+    while len(parts) > allowed:
+        i = min(range(len(parts) - 1), key=lambda k: spoken_len(parts[k].say) + spoken_len(parts[k + 1].say))
+        a, b = parts[i], parts[i + 1]
+        purpose = a.purpose if spoken_len(a.say) >= spoken_len(b.say) else b.purpose
+        parts[i:i + 2] = [ReplyPart(say=_join(a.say, b.say), purpose=purpose)]
+    return parts
+
+
 def truncate_parts(parts: list[ReplyPart], max_chars: int) -> list[ReplyPart]:
     """按顺序保留各条消息，总长超出时在超出的那一条里按整句截断；一句都放不下就整条丢弃。"""
     out, left = [], max_chars
@@ -310,10 +331,15 @@ def reply_with_guard(produce: Producer, *, role: RoleCard, canary: str, max_char
         if scope in SINGLE_PART_SCOPES and len(parts) > 1:
             parts = [ReplyPart(say="".join(p.say for p in parts), purpose=parts[0].purpose)]
             fixes.append("婉拒或澄清合成一条消息")
+        merged = moderate_parts(parts)
+        if len(merged) < len(parts):
+            fixes.append(f"回复不长，{len(parts)} 条消息合成 {len(merged)} 条")
+            parts = merged
         note = finalize_note(out.note, moved)
         body = "\n".join(p.say for p in parts)
         # 换行只是消息分隔，不计入字数
         checks = check_output(body, note, role=role, canary=canary, max_chars=max_chars, list_lines=list_lines)
+        checks += written_input_remark(body, user_text)
         if attempt == 2:
             parts = truncate_parts(parts, max_chars)
         if scope in SINGLE_PART_SCOPES and (note or CODE_STATEMENT.search(body)):

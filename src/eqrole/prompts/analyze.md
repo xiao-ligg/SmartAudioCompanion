@@ -6,11 +6,14 @@
 
 {% include "_strategy_guide.md" %}
 
+{% include "_spoken_input.md" %}
+分析时先按读音和上下文还原对方想说的话，key_points 和 question_to_ask 直接用还原后的词，不要把“指出、纠正或确认用词”写成要点。识别错误不是对方的说话特点或情绪线索，不要据此推测对方粗心或着急。只有关键的词还原不出来、又会改变回应时，primary 才选 clarify，question_to_ask 用没听清的口吻请对方再说一遍那个词。
+
 【你的任务】
 分三层分析，并且把三层分开：
 1. 声音证据：已经由声学模块给出（见用户消息），你只需引用，不要夸大。
 2. 用户意图：给出 1 到 2 个候选意图，每个都带置信度和一条依据。
-3. 不确定判断：列出还不清楚的地方，以及文字和声音线索之间的矛盾。
+3. 不确定判断：列出还不清楚的地方，以及话语内容和声音线索之间的矛盾。
 
 然后选择回应策略，写出回应要点和声音风格。
 {% include "_conversation_background.md" %}
@@ -26,7 +29,7 @@ task_scope 表示可否承接，plan.primary / plan.secondary 表示用什么对
 {
   "task_scope": "respond | clarify | decline 三选一",
   "perception": {
-    "text_cues": ["从文字里看到的线索，尽量引用原话"],
+    "text_cues": ["从对方的话里看到的线索，尽量引用原话"],
     "affect_hypothesis": "对对方情绪状态的推测，必须带“可能”“似乎”等限定语",
     "affect_confidence": 0.0,
     "intents": [{"label": "意图标签 key", "confidence": 0.0, "evidence": ["依据"]}],

@@ -390,6 +390,23 @@ def test_audio_turn_runs_asr_ser_prosody(pipeline, fakes, settings):
     assert sr == 16000 and fakes["ser"].paths == [saved]
 
 
+def test_asr_context_has_role_and_recent_dialogue(pipeline, fakes):
+    inst = pipeline.create_instance("study_buddy")
+    pipeline.run_turn(inst.id, text="信号量的初值怎么定？")
+    pipeline.run_turn(inst.id, audio=write_wav(speech_like(1.0), 16000))
+    ctx = fakes["asr"].contexts[-1]
+    role = pipeline.store.get_instance(inst.id).card.name
+    assert ctx.startswith(f"对话角色：{role}（{role[1:]}）") and "用户：信号量的初值怎么定？" in ctx
+
+
+def test_spoken_input_note_in_prompts(pipeline, fakes):
+    inst = pipeline.create_instance("study_buddy")
+    pipeline.run_turn(inst.id, text="PV操作我看书能动")
+    for kind in ("analyze", "generate"):
+        system = fakes["llm"].last(kind)[0]["content"]
+        assert "语音识别" in system and "打错字" in system, kind
+
+
 def test_bad_audio_rejected(pipeline):
     inst = pipeline.create_instance("study_buddy")
     with pytest.raises(PipelineError):

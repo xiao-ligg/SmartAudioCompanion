@@ -6,6 +6,8 @@
 
 {% include "_strategy_guide.md" %}
 
+{% include "_spoken_input.md" %}
+
 【要求】
 {% include "_conversation_background.md" %}
 - 根据本轮原话及更正重新选择 background_details。与主题无关时填 []。tone 只描述口语特点。

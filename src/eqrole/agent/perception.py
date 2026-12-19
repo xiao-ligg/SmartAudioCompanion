@@ -39,7 +39,7 @@ EMOTION_ZH = {
 MARGIN_THRESHOLD = 0.15
 SER_TOP_K = 3
 
-# 文字里“说自己没事”的表达 / 明确的负面表达
+# 话里“说自己没事”的表达 / 明确的负面表达
 _FINE_WORDS = ("没事", "挺好", "还好", "没关系", "无所谓", "不要紧", "还行")
 _NEG_WORDS = ("难过", "伤心", "崩溃", "好烦", "焦虑", "失望", "压力好大", "绝望")
 
@@ -131,7 +131,7 @@ def evidence_from_hint(hint: VoiceHint) -> VoiceEvidence:
 
 
 def text_voice_conflicts(text: str, ev: Optional[VoiceEvidence]) -> list[str]:
-    """文字线索与声学线索的明显矛盾（只提示“不一致”，不判定哪个是真的）。"""
+    """话语内容与声学线索的明显矛盾（只提示“不一致”，不判定哪个是真的）。"""
     if not ev or not ev.coarse:
         return []
     labels = set(ev.coarse.values())
@@ -139,8 +139,8 @@ def text_voice_conflicts(text: str, ev: Optional[VoiceEvidence]) -> list[str]:
     fine = next((w for w in _FINE_WORDS if w in text), None)
     if fine and labels & {"low", "tense", "irritated"}:
         lb = next(lb for lb in ("low", "tense", "irritated") if lb in labels)
-        out.append(f"文字里说“{fine}”，但声学线索{COARSE_ZH[lb]}，两者不一致，不能据此认定对方的真实感受")
+        out.append(f"话里说“{fine}”，但声学线索{COARSE_ZH[lb]}，两者不一致，不能据此认定对方的真实感受")
     neg = next((w for w in _NEG_WORDS if w in text), None)
     if neg and labels == {"positive"}:
-        out.append(f"文字里提到“{neg}”，但声学线索偏积极，可能是自嘲或轻描淡写，需要留意")
+        out.append(f"话里提到“{neg}”，但声学线索偏积极，可能是自嘲或轻描淡写，需要留意")
     return out

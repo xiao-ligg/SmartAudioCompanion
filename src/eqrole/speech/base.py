@@ -51,7 +51,7 @@ class SERResult:
 class ASRProvider(Protocol):
     name: str
 
-    def transcribe(self, wav: bytes) -> ASRResult: ...
+    def transcribe(self, wav: bytes, context: str = "") -> ASRResult: ...
 
 
 class SERProvider(Protocol):

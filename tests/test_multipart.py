@@ -6,7 +6,7 @@ from typing import Optional
 import pytest
 from pydantic import BaseModel
 
-from eqrole.agent.generator import EditedReply, ReplyOut, reply_with_guard, truncate_parts
+from eqrole.agent.generator import EditedReply, ReplyOut, moderate_parts, reply_with_guard, truncate_parts
 from eqrole.director.llm import DirectorGroup, assemble, number_sentences
 from eqrole.director.validate import ScriptInvalid, validate_script
 from eqrole.llm.client import SchemaUnsupported, _NO_SCHEMA, chat_model, drop_null_defaults, strict_schema
@@ -16,7 +16,9 @@ from eqrole.speech.engines.base import CuedSegment
 from eqrole.speech.prep.profiles import TagBudget, clean_instruction, clean_tagged, clean_weights, normalize_emo
 from eqrole.store import new_id
 
-TWO = [("听起来你今天真的挺累的。先别急着收拾。", "comfort"), ("晚上早点睡，明天再整理错题吧？", "advise")]
+# 总长 50 字以上：适度分条时保留两条
+TWO = [("听起来你今天真的挺累的，复习了一整天，脑子估计已经转不动了。先别急着收拾。", "comfort"),
+       ("晚上早点睡，明天上午精神好的时候再整理错题，效率会高很多吧？", "advise")]
 
 
 # ---------------------------------------------------------------- 严格结构化输出
@@ -112,6 +114,40 @@ def test_guard_counts_total_length_and_truncates_by_message(catalog):
     en = [ReplyPart(say="Honestly, focus is a skill, not willpower. What works for me is the pomodoro method."),
           ReplyPart(say="Twenty five minutes of work, then a short break. Repeat it four times.")]
     assert truncate_parts(en, 60)[1].say == "Twenty five minutes of work, then a short break."
+
+
+def test_short_replies_are_not_split():
+    short = [ReplyPart(say="你好呀，我是金子文。", purpose="listen"), ReplyPart(say="最近怎么样？", purpose="clarify")]
+    assert [(p.say, p.purpose) for p in moderate_parts(short)] == [("你好呀，我是金子文。最近怎么样？", "listen")]
+    # 不到 110 字最多两条：合并总长最短的相邻两条，目的取较长那条的
+    three = [ReplyPart(say="操作系统、数据库、概率论，四门硬课的作业加项目再加汇报全堆一块儿了。", purpose="listen"),
+             ReplyPart(say="换谁都会觉得头大。", purpose="comfort"),
+             ReplyPart(say="你想先吐槽缓一缓，还是挑个最急的看看怎么拆？", purpose="clarify")]
+    merged = moderate_parts(three)
+    assert [p.purpose for p in merged] == ["listen", "clarify"]
+    assert merged[1].say == "换谁都会觉得头大。你想先吐槽缓一缓，还是挑个最急的看看怎么拆？"
+    long = [ReplyPart(say="一" * 40 + "。"), ReplyPart(say="二" * 40 + "。"), ReplyPart(say="三" * 40 + "。")]
+    assert len(moderate_parts(long)) == 3
+    # 英文接在句号后面补空格，没有句末标点时先补上
+    en = moderate_parts([ReplyPart(say="Sounds rough"), ReplyPart(say="Get some sleep.")])
+    assert en[0].say == "Sounds rough. Get some sleep."
+
+
+def test_reply_that_treats_speech_as_typing_is_edited(catalog):
+    seen = []
+
+    def polish(original, repair):
+        seen.append(repair)
+        return ReplyOut(messages=[ReplyPart(say="PV 操作看书能懂、做题卡住很常见，关键是先找准信号量的初值。")])
+
+    remark = [("你是不是打错字了？看书能动是什么意思，是想说能懂吗？PV 操作做题卡住很常见。", "clarify")]
+    gen = _guard([remark], catalog, polish=polish, user_text="PV操作我看书能动，但是一做真题就无从下手")
+    assert seen and "语音识别" in seen[0] and "打错字" not in gen.say
+    # 对方自己说到错别字时，回复谈错别字是正常的
+    seen.clear()
+    gen = _guard([[("错别字多半是赶时间，交之前通读一遍就能挑出大半。", "advise")]], catalog, polish=polish,
+                 user_text="我论文里错别字好多")
+    assert not seen and not any(i.kind == "written_input" for i in gen.guard.output_issues)
 
 
 def test_style_edit_can_drop_a_message(catalog):

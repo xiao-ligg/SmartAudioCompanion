@@ -8,7 +8,7 @@ import pytest
 
 from eqrole.llm.client import LLMError, chat_model, extract_json
 from eqrole.schemas import StrategyPlan
-from eqrole.speech.asr_qwen import QwenASR, parse_asr_response
+from eqrole.speech.asr_qwen import QwenASR, echoes_context, parse_asr_response
 from eqrole.speech.audio_utils import write_wav
 from eqrole.speech.ser_emotion2vec import normalize_label
 
@@ -43,6 +43,52 @@ def test_qwen_asr_request(settings):
     part = seen["body"]["messages"][0]["content"][0]
     assert part["type"] == "input_audio" and part["input_audio"]["data"].startswith("data:audio/wav;base64,")
     assert seen["body"]["asr_options"] == {"enable_itn": True}
+
+
+def _asr_with(settings, answer):
+    """answer(body) → (状态码, 识别文字)；返回 ASR 实例和收到的请求体列表。"""
+    bodies = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content)
+        bodies.append(body)
+        code, text = answer(body)
+        if code != 200:
+            return httpx.Response(code, json={"error": {"message": "bad input"}})
+        data = json.loads(json.dumps(ASR_RESPONSE))
+        data["choices"][0]["message"]["content"] = text
+        return httpx.Response(200, json=data)
+
+    settings.dashscope_api_key = "k"
+    asr = QwenASR(settings, http_client=httpx.Client(transport=httpx.MockTransport(handler)))
+    asr.client = asr.client.with_options(max_retries=0)
+    return asr, bodies
+
+
+CTX = "对话角色：金子文，物理系学生\n最近的对话：\n用户：我现在只记得PCB、running、ready这些概念"
+
+
+def test_qwen_asr_sends_context_as_system_text(settings):
+    asr, bodies = _asr_with(settings, lambda body: (200, "子文，PV操作我看书能懂。"))
+    wav = write_wav(np.zeros(1600, dtype=np.float32), 16000)
+    assert asr.transcribe(wav, CTX).text == "子文，PV操作我看书能懂。" and len(bodies) == 1
+    system = bodies[0]["messages"][0]
+    assert system["role"] == "system" and system["content"] == [{"type": "text", "text": CTX}]
+    assert bodies[0]["messages"][1]["content"][0]["type"] == "input_audio"
+
+
+def test_qwen_asr_retries_without_context_on_echo_or_error(settings):
+    wav = write_wav(np.zeros(1600, dtype=np.float32), 16000)
+    # 无人声时模型把上下文原样输出：不带上下文再识别一次
+    asr, bodies = _asr_with(settings, lambda body: (200, CTX if body["messages"][0]["role"] == "system" else ""))
+    assert asr.transcribe(wav, CTX).text == "" and len(bodies) == 2
+    assert bodies[1]["messages"][0]["role"] == "user"
+    # 带上下文的请求被拒绝时也退回不带上下文
+    asr, bodies = _asr_with(settings, lambda body: (400, "") if body["messages"][0]["role"] == "system"
+                            else (200, "我们能干翻友商吗？"))
+    assert asr.transcribe(wav, CTX).text == "我们能干翻友商吗？" and len(bodies) == 2
+    # 复述几个词不算念出上下文
+    assert not echoes_context("PCB是什么来着？", CTX) and echoes_context("我现在只记得PCB、running、ready", CTX)
 
 
 # ---------------------------------------------------------------- LLM 工具
