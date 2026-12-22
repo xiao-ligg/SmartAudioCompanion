@@ -1,245 +1,311 @@
-// 对话页（一个角色实例 = 一条对话）：连续语音交互 + 可更正的意图/策略面板 + 防护与记忆展示 + 声音表达调整
-import { bindViewMode, isAdvanced } from "./view-mode.js";
+// 聊天窗口（一个角色实例 = 一位“好友”的对话）：
+// 回复以语音条出现（语音合成好才出现，不显示“思考中”），点击播放、可“转文字”；按住说话、连续对话、聊天信息。
+// 开发者模式下联动开发者面板（本轮分析、记忆、配置）。
+import { isAdvanced } from "./view-mode.js";
 import { api } from "./api.js";
-import {
-  AGREEMENT_ZH, EMOTION_ZH, GUARD_ACTION_ZH, GUARD_LEVEL_ZH, LAYER_ZH, MEMORY_MODE_ZH, TRACE_REASON_ZH,
-  DIRECTOR_ZH, ENGINE_STATUS_ZH, NONVERBAL_ZH, SPEECH_EMOTION_ZH, capsText, engineLabel,
-  esc, fmtGap, fmtLatency, fmtTime, guardCat, llmText, modelRows, overridesText, pct, selectedVariant,
-  strategyChip, toast, usesGemini,
-} from "./common.js";
+import { catalog } from "./catalog.js";
+import { MY_AVATAR, avatar, esc, fmtChatTime, overridesText, selectedVariant, toast } from "./common.js";
 import { MemoryPanel } from "./memory.js";
 import { VoiceInput } from "./recorder.js";
 import { Microphone, micError } from "./microphone.js";
+import * as devpanel from "./devpanel.js";
 
 const $ = (s) => document.querySelector(s);
-const state = {
-  health: null, scenarios: [], strategies: [], intents: {}, engines: [], engineStatus: "", scriptLoading: new Set(),
-  instance: null, selectedTurnId: null, busy: false, pending: null, failedTurn: null, tab: "panel",
-  freshVariant: null, popped: new Set(), playToken: null,
-};
-const player = new Audio();
-let stopPlayback = null;
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+const TIME_GAP_MS = 5 * 60 * 1000;  // 两条消息相隔超过 5 分钟时显示时间
+const WAVE = `<svg class="wave" viewBox="0 0 24 24" aria-hidden="true"><circle class="w0" cx="6" cy="12" r="1.9"/>
+  <path class="w1" d="M10 8.2a5.2 5.2 0 0 1 0 7.6"/><path class="w2" d="M13.6 4.8a10 10 0 0 1 0 14.4"/></svg>`;
 
-/** 这一版回复的各条消息（旧数据按一条处理）。 */
-function bubblesOf(v) {
-  return v.parts?.length ? v.parts : [{ say: v.reply_text, purpose: null }];
-}
-
-/** 新回复依次弹出：下一条的出现时间取决于上一条的长短（0.5–0.9 秒）。 */
-function popDelays(bubbles) {
-  let t = 0;
-  return bubbles.map((b, i) => {
-    const d = t;
-    t += Math.min(900, Math.max(500, 300 + 25 * [...(bubbles[i].say || "")].length));
-    return d;
-  });
-}
-
-/** 播放时高亮正在说的那条消息（直接改 DOM，不重绘，避免打断弹出动画）。 */
-function setSpeaking(turnId, part) {
-  document.querySelectorAll(".bubble-row.speaking").forEach((el) => el.classList.remove("speaking"));
-  if (turnId == null) return;
-  document.querySelector(`.bubble-row[data-turn="${turnId}"][data-part="${part}"]`)?.classList.add("speaking");
-}
-
-function interruptPlayback() {
-  state.playToken = null;
-  if (stopPlayback) stopPlayback();
-}
+const state = {
+  instance: null, openToken: 0, selectedTurnId: null,
+  busy: new Set(),          // 有请求在进行的实例
+  pendingUser: null,        // 已发出、还在等结果的消息 {instId, text, audio, url, duration}
+  failedTurn: null,         // 发送失败的消息（同上，加 retryable、message）
+  delivering: new Map(),    // 正在投递的回复：variantId → {instId, shown, play}
+  failedParts: new Map(),   // 语音合成失败、改为显示文字的消息：variantId → Set(part)
+  unplayed: new Set(),      // 新收到、还没播放的语音（只记在本页）
+  justShown: new Set(),     // 刚出现的消息，播放弹出动画
+  loading: null,            // 点击播放时正在合成的语音
+};
+const playback = { queue: [], running: false, token: 0, current: null, stop: null };
+const player = new Audio();
+let hooks = { onActivity() {}, onUnread() {}, onDeleted() {}, onBack() {} };
 let voice = null;
 let microphone = null;
 let memoryPanel = null;
 
-// ------------------------------------------------------------ 初始化
-async function init() {
-  const id = new URLSearchParams(location.search).get("instance");
-  if (!id) {
-    location.replace("index.html");
-    return;
+// ------------------------------------------------------------ 本地偏好
+const prefs = {
+  get(key, fallback) {
+    try { const v = localStorage.getItem(key); return v === null ? fallback : JSON.parse(v); } catch { return fallback; }
+  },
+  set(key, value) {
+    try { localStorage.setItem(key, JSON.stringify(value)); } catch {}
+  },
+};
+const transcripts = new Set(prefs.get("eqrole.transcripts", []));  // 已“转文字”的语音
+function toggleTranscript(key) {
+  if (transcripts.has(key)) transcripts.delete(key);
+  else transcripts.add(key);
+  prefs.set("eqrole.transcripts", [...transcripts].slice(-500));
+}
+const autoplay = () => prefs.get("eqrole.autoplay", true) !== false;
+
+// ------------------------------------------------------------ 数据辅助
+/** 这一版回复的各条消息（旧数据按一条处理）。 */
+export function bubblesOf(v) {
+  return v.parts?.length ? v.parts : [{ say: v.reply_text, purpose: null }];
+}
+const partKey = (vid, i) => `${vid}:${i}`;
+const userKey = (turnId) => `u:${turnId}`;
+function splitKey(key) {
+  const i = key.lastIndexOf(":");
+  return [key.slice(0, i), Number(key.slice(i + 1))];
+}
+function audioUrl(v, i) {
+  return v.audio_urls?.[i] || (bubblesOf(v).length === 1 ? v.audio_url : null) || null;
+}
+function partSeconds(v, i) {
+  const r = v.audio_parts?.[i]?.render || (bubblesOf(v).length === 1 ? v.render : null);
+  return r?.duration_s ?? null;
+}
+const wavSeconds = (blob) => Math.max(0, (blob.size - 44) / 32000);  // 16kHz 单声道 16 位
+const isOpen = (instId) => state.instance?.id === instId;
+
+function findTurn(id) {
+  return state.instance?.turns.find((t) => t.id === id);
+}
+function findVariant(vid) {
+  for (const t of state.instance?.turns || []) {
+    const v = t.variants.find((x) => x.id === vid);
+    if (v) return [t, v];
   }
-  bindViewMode(updateView);
-  try {
-    state.instance = await api.getInstance(id);
-  } catch (e) {
-    toast(`加载失败：${e.message}`, true);
-    $("#messages").innerHTML = `<div class="empty">无法加载这个角色实例（${esc(e.message)}）。<br><a href="index.html">返回实例列表</a></div>`;
-    return;
-  }
-  state.selectedTurnId = state.instance.turns.at(-1)?.id || null;
-  memoryPanel = new MemoryPanel($("#memory-panel"), state.instance);
+  return [null, null];
+}
+
+/** 合成结果写回：投递时持有的对象和当前对话里的对象（重新打开对话后是新对象）都要更新。 */
+function applyVariant(v, updated) {
+  Object.assign(v, updated);
+  const [, cur] = findVariant(updated.id);
+  if (cur && cur !== v) Object.assign(cur, updated);
+}
+
+async function synthPart(v, i, script = null) {
+  const res = await api.speech(v.id, script, i);
+  applyVariant(v, res.variant);
+  devpanel.meta.engineStatus = "running";
+  return res.audio_url;
+}
+
+// ------------------------------------------------------------ 初始化、打开与关闭
+export function initChat(h) {
+  hooks = { ...hooks, ...h };
   microphone = new Microphone();
   voice = new VoiceInput({ getStream: () => microphone.open(),
-    onUtterance: (wav) => sendTurn({ audio: wav }), onState: setMicState });
-  $("#chat-name").textContent = state.instance.label;
-  document.title = `${state.instance.label} · 语音陪伴`;
+    onUtterance: (wav) => sendTurn({ audio: wav }), onState: setCallState });
+  memoryPanel = new MemoryPanel($("#memory-panel"), null);
+  devpanel.initDevPanel({ state, findTurn, bubblesOf, regenerate, resynth, playTurn, memoryPanel, toast });
   bindEvents();
-  updateView();
+  setInputMode(prefs.get("eqrole.inputMode", "voice"));
+}
+
+export async function openChat(id) {
+  if (state.instance?.id === id) return;
+  if (state.instance) await closeChat();
+  const token = ++state.openToken;
+  $("#chat-empty").hidden = true;
+  $("#chat-view").hidden = false;
+  $("#chat-name").textContent = "";
+  $("#messages").innerHTML = "";
+  if (isAdvanced()) $("#panel").innerHTML = `<p class="muted small">加载中……</p>`;
+  let inst;
+  try {
+    [inst] = await Promise.all([api.getInstance(id), catalog.loadBase().catch(() => {})]);
+  } catch (e) {
+    if (token === state.openToken) $("#messages").innerHTML = `<div class="sys">无法打开这个对话（${esc(e.message)}）</div>`;
+    return;
+  }
+  if (token !== state.openToken) return;
+  state.instance = inst;
+  state.selectedTurnId = inst.turns.at(-1)?.id || null;
+  memoryPanel.instance = inst;
+  memoryPanel.data = null;
+  $("#chat-name").textContent = inst.label;
+  document.title = `${inst.label} · 语音陪伴`;
+  renderMessages();
+  if (isAdvanced()) refreshDev();
   if (!window.isSecureContext) {
     toast("当前页面不是安全上下文，浏览器会禁用麦克风。请通过 localhost（SSH 端口转发）或 HTTPS 访问。", true);
   }
 }
 
-function renderStatus() {
-  const h = state.health;
-  if (!h || !isAdvanced()) return;
-  const badge = (ok, okText, badText) => `<span class="badge ${ok ? "ok" : "warn"}">${esc(ok ? okText : badText)}</span>`;
-  const eng = state.instance.tts.engine;
-  const st = state.engineStatus;
-  $("#status").innerHTML = [
-    badge(h.llm_configured, `LLM：${h.models.llm}`, "未配置 DASHSCOPE_API_KEY"),
-    badge(h.llm_configured, `ASR：${h.models.asr}`, "ASR 不可用"),
-    `<span class="badge ${st === "running" ? "ok" : st === "unavailable" ? "warn" : ""}">TTS：${esc(engineLabel(state.engines, eng))}（${esc(ENGINE_STATUS_ZH[st] || st)}）</span>`,
-    `<span class="badge">${h.ser_provider === "none" ? "情绪识别：仅 ASR 标签" : "情绪识别：" + esc(h.models.ser)}</span>`,
-    usesGemini(state.instance.llm) ? geminiBadge(h.gemini) : "",
-  ].join("");
+export async function closeChat() {
+  state.openToken++;
+  interruptPlayback();
+  if (voice.ptt) await voice.stopPTT().catch(() => {});
+  $("#ptt-overlay").hidden = true;
+  if (voice.continuous) await voice.stopContinuous();
+  setCallState("idle");
+  state.instance = null;
+  state.selectedTurnId = null;
+  memoryPanel.instance = null;
+  memoryPanel.visible = false;
+  if ($("#info-drawer").open) $("#info-drawer").close();
+  document.getElementById("app").classList.remove("dev-open");
+  $("#chat-view").hidden = true;
+  $("#chat-empty").hidden = false;
+  document.title = "语音陪伴";
+  if (isAdvanced()) devpanel.renderAll();
 }
 
-function geminiBadge(g) {
-  if (!g?.configured) return `<span class="badge warn">本实例选了 Gemini，但未配置 GEMINI_API_KEY</span>`;
-  const u = g.usage || { calls: 0 };
-  const limit = u.daily_limit ? ` / 上限 ${u.daily_limit}` : "";
-  const full = u.daily_limit && u.calls >= u.daily_limit;
-  return `<span class="badge ${full ? "warn" : "ok"}">Gemini：${esc(g.model)} · 今日 ${u.calls} 次${limit}</span>`;
-}
-
-let detailsRequest;
-async function updateView() {
-  if (!voice) return;
+/** 切换标准模式 / 开发者模式。 */
+export function onModeChange() {
   if (!isAdvanced()) {
-    switchTab("panel");
-    renderMessages();
+    devpanel.switchTab("panel", { visible: false });
+    document.getElementById("app").classList.remove("dev-open");
+    if (state.instance) renderMessages({ keepScroll: true });
     return;
   }
-  if (!detailsRequest) {
-    detailsRequest = Promise.all([api.health(), api.scenarios(), api.strategies(), api.intents(), api.ttsEngines(true)])
-      .then(([health, scenarios, strategies, intents, engines]) => {
-        Object.assign(state, { health, scenarios, strategies, intents, engines });
-        state.engineStatus = engines.find(e => e.id === state.instance.tts.engine)?.status || "unavailable";
-      });
-  }
-  try { await detailsRequest; } catch (e) {
-    detailsRequest = null;
-    toast(`加载高级设置失败：${e.message}`, true);
-    renderMessages();
+  refreshDev();
+}
+
+async function refreshDev() {
+  try { await devpanel.loadMeta(); } catch (e) {
+    toast(`加载开发者信息失败：${e.message}`, true);
     return;
   }
   if (!isAdvanced()) return;
-  renderStatus();
-  renderInstanceInfo();
-  renderAll();
-}
-
-function renderInstanceInfo() {
-  const i = state.instance;
-  const c = i.card;
-  $("#inst-info").innerHTML = `<div><b>${esc(i.label)}</b></div>
-    <div class="identity">${esc(c.name)} · ${esc(c.identity)}</div>
-    <div class="ic-tags">
-      <span class="chip ${i.memory_mode === "layered" ? "comfort" : ""}">${esc(MEMORY_MODE_ZH[i.memory_mode])}</span></div>
-    <div class="small">模型：${esc(llmText(i.llm))}</div>
-    <div class="small">TTS：${esc(engineLabel(state.engines, i.tts.engine))}</div>
-    <div class="small">音色：${esc(i.tts.voice_id)} · 配音导演：${esc(DIRECTOR_ZH[i.tts.director] || i.tts.director)}</div>
-    <div class="small muted">基础风格：${esc(i.tts.base_style || "—")} · 语速 ${i.tts.base_speed} · 音量 ${i.tts.volume_db}dB</div>
-    <details><summary class="small muted">角色卡快照（创建时冻结）</summary><div class="small">${esc(c.persona)}</div>
-      ${c.supported_tasks?.length ? `<div class="small">可承接的任务：${esc(c.supported_tasks.join("、"))}</div>` : ""}
-      <ul class="small">${[...c.speaking_style, ...c.boundaries].map((x) => `<li>${esc(x)}</li>`).join("")}</ul></details>
-    <div class="small muted">创建于 ${esc(fmtTime(i.created_at))}</div>`;
-  $("#link-export").href = api.exportUrl(i.id);
-  $("#link-export").setAttribute("download", `${i.id}.md`);
-}
-
-function renderScenarioInfo() {
-  const sc = state.scenarios.find(s => s.id === state.instance?.scenario_id);
-  $("#scenario-card").classList.toggle("hidden", !sc);
-  if (!sc) return;
-  $("#scenario-info").innerHTML = [`<b>${esc(sc.title)}</b>`, esc(sc.background),
-    sc.goal && `对话目标：${esc(sc.goal)}`].filter(Boolean).join("<br>");
-}
-
-async function refreshInstance() {
-  state.instance = await api.getInstance(state.instance.id);
-  memoryPanel.instance = state.instance;
-  renderAll();
+  if (state.instance) renderMessages({ keepScroll: true });
+  devpanel.renderAll();
+  const active = document.querySelector("#dev-pane .tab.active")?.dataset.tab || "panel";
+  devpanel.switchTab(active);
 }
 
 function renderAll() {
   renderMessages();
-  renderPanel();
-  if (isAdvanced()) renderScenarioInfo();
+  if (isAdvanced()) devpanel.renderAll();
 }
 
-function findTurn(id) {
-  return state.instance?.turns.find((t) => t.id === id);
+// ------------------------------------------------------------ 消息渲染
+function row(side, body, { pop = false } = {}) {
+  const av = side === "me" ? MY_AVATAR : `<button type="button" class="avatar-btn" data-profile aria-label="查看聊天信息">
+    ${avatar(state.instance.label, state.instance.card_id)}</button>`;
+  return `<div class="msg ${side}${pop ? " pop" : ""}">${av}<div class="msg-body">${body}</div></div>`;
 }
 
-// ------------------------------------------------------------ 消息流
-function guardChip(v) {
-  const g = v.guard;
-  if (!g) return "";
-  const parts = [];
-  if (g.input.level !== "safe") parts.push(`<span class="chip guard" title="输入防护">防护：${esc(GUARD_LEVEL_ZH[g.input.level])}</span>`);
-  if (g.action === "rewritten" || g.action === "fallback") {
-    parts.push(`<span class="chip guard" title="输出检查">${esc(GUARD_ACTION_ZH[g.action])}</span>`);
+function voiceBubble({ key, seconds, text, mine = false, transcript = true }) {
+  const secs = seconds == null ? null : Math.max(1, Math.round(seconds));
+  const width = secs == null ? 96 : Math.min(240, 84 + secs * 8);
+  const shown = transcript && transcripts.has(key);
+  const cls = ["voice", state.loading === key && "loading", playback.current?.key === key && "playing"].filter(Boolean).join(" ");
+  const dot = !mine && state.unplayed.has(key) ? `<span class="unread-dot" title="未播放"></span>` : "";
+  return `<div class="voice-row">
+      <button type="button" class="${cls}" data-voice="${esc(key)}" style="width:${width}px"
+        aria-label="${mine ? "我的" : ""}语音${secs ? ` ${secs} 秒` : ""}，点击播放">${WAVE}<span class="secs">${secs ? `${secs}"` : ""}</span></button>
+      ${dot}
+      ${transcript ? `<button type="button" class="to-text" data-transcript="${esc(key)}">${shown ? "隐藏文字" : "转文字"}</button>` : ""}
+    </div>
+    ${shown ? `<div class="transcript">${esc(text)}</div>` : ""}`;
+}
+
+function userMessage(t, adv) {
+  const meta = adv ? `<div class="msg-meta">${t.user_audio_url ? "语音" : (t.voice_evidence?.simulated ? "文字 · 模拟声音证据" : "文字")}</div>` : "";
+  if (t.user_audio_url) {
+    return row("me", voiceBubble({ key: userKey(t.id), mine: true, seconds: t.voice_evidence?.prosody?.duration_s, text: t.user_text }) + meta);
   }
-  return parts.join(" ");
+  return row("me", `<div class="bubble">${esc(t.user_text)}</div>${meta}`);
 }
 
-function renderMessages() {
+function botMessages(t, adv) {
+  const v = selectedVariant(t);
+  if (!v) return "";
+  const bubbles = bubblesOf(v);
+  const d = state.delivering.get(v.id);
+  const visible = d ? d.shown : bubbles.length;
+  if (!visible) return "";  // 语音还没合成好：什么都不显示
+  const failed = state.failedParts.get(v.id);
+  const rows = [];
+  for (let i = 0; i < visible; i++) {
+    const key = partKey(v.id, i);
+    const pop = state.justShown.has(key);
+    if (failed?.has(i)) {
+      rows.push(row("them", `<div class="fail-row"><div class="bubble">${esc(bubbles[i].say)}</div>
+        <button type="button" class="fail-btn" data-retry-part="${esc(key)}" title="语音生成失败，点击重新生成" aria-label="语音生成失败，重新生成">!</button></div>`, { pop }));
+    } else {
+      rows.push(row("them", voiceBubble({ key, seconds: partSeconds(v, i), text: bubbles[i].say }), { pop }));
+    }
+  }
+  if (v.note && !d) rows.push(row("them", `<div class="bubble note">${esc(v.note)}</div>`, { pop: state.justShown.has(`${v.id}:note`) }));
+  let meta = "";
+  if (adv) {
+    const idx = t.variants.findIndex((x) => x.id === v.id);
+    const versions = t.variants.length > 1
+      ? `<span class="versions"><button type="button" class="linkbtn" data-ver="${t.id}" data-delta="-1" ${idx === 0 ? "disabled" : ""} aria-label="上一个版本">◀</button>
+         版本 ${idx + 1}/${t.variants.length}
+         <button type="button" class="linkbtn" data-ver="${t.id}" data-delta="1" ${idx === t.variants.length - 1 ? "disabled" : ""} aria-label="下一个版本">▶</button></span>`
+      : "";
+    const corrected = v.overrides ? `<span title="用户更正">已更正：${esc(overridesText(v.overrides, devpanel.meta.intents))}</span>` : "";
+    meta = `<div class="turn-meta">${devpanel.strategyChip(v)}${devpanel.guardChip(v)}${versions}${corrected}
+      <button type="button" class="linkbtn" data-select="${t.id}">分析</button></div>`;
+  }
+  return `<div class="turn-bot${adv && t.id === state.selectedTurnId ? " selected" : ""}" data-turn="${t.id}">${rows.join("")}${meta}</div>`;
+}
+
+function localUserMessage(p, failed) {
+  const body = p.url
+    ? voiceBubble({ key: "local", mine: true, seconds: p.duration, text: "", transcript: false })
+    : `<div class="bubble">${esc(p.text)}</div>`;
+  const mark = failed ? `<button type="button" class="fail-btn" data-retry-turn title="${esc(p.message)}"
+    aria-label="发送失败，${p.retryable ? "点击重发" : "查看原因"}">!</button>` : "";
+  return row("me", `<div class="fail-row">${mark}${body}</div>`)
+    + (failed ? `<div class="sys">${esc(p.message)}${p.retryable ? "。点红色感叹号重新发送" : ""}</div>` : "");
+}
+
+function renderMessages({ keepScroll = false } = {}) {
   const box = $("#messages");
   const inst = state.instance;
   if (!inst) return;
-  const parts = [];
-  if (!inst.turns.length && !state.pending && !state.failedTurn) {
-    parts.push(`<div class="empty">这是和${esc(inst.card.name)}的对话。点击“开始连续语音对话”直接说话，或在下方打字。</div>`);
-  }
+  const nearBottom = box.scrollHeight - box.scrollTop - box.clientHeight < 80;
+  const prevTop = box.scrollTop;
+  const adv = isAdvanced();
+  const out = [`<div class="sys">你已添加了 ${esc(inst.label)}，现在可以开始聊天了。</div>`];
+  const sc = catalog.scenario(inst.scenario_id);
+  if (sc) out.push(`<div class="sys">情境：${esc(sc.title)}</div>`);
   let prev = null;
   for (const t of inst.turns) {
-    if (prev && t.episode !== prev.episode) {
-      parts.push(`<div class="divider">${esc(fmtGap(prev.created_at, t.created_at))} · 第 ${t.episode + 1} 次聊天 · ${esc(fmtTime(t.created_at))}</div>`);
+    const newEpisode = !prev || t.episode !== prev.episode;
+    if (!prev || new Date(t.created_at) - new Date(prev.created_at) > TIME_GAP_MS || (adv && newEpisode)) {
+      out.push(`<div class="sys time">${esc(fmtChatTime(t.created_at))}${adv && newEpisode ? ` · 第 ${t.episode + 1} 次聊天` : ""}</div>`);
     }
     prev = t;
-    const v = selectedVariant(t);
-    const idx = t.variants.findIndex((x) => x.id === v.id);
-    const ev = t.voice_evidence;
-    const src = t.user_audio_url
-      ? `语音 · <button class="linkbtn" data-play-url="${esc(t.user_audio_url)}">原声</button>`
-      : (isAdvanced() ? (ev?.simulated ? "文字 · 模拟声音证据" : "文字") : "");
-    parts.push(`<div class="msg user"><div class="bubble">${esc(t.user_text)}</div>${src ? `<div class="meta">${src}</div>` : ""}</div>`);
-    const versions = isAdvanced() && t.variants.length > 1
-      ? `<span><button class="linkbtn" data-ver="${t.id}" data-delta="-1" ${idx === 0 ? "disabled" : ""}>◀</button>
-         版本 ${idx + 1}/${t.variants.length}
-         <button class="linkbtn" data-ver="${t.id}" data-delta="1" ${idx === t.variants.length - 1 ? "disabled" : ""}>▶</button></span>`
-      : "";
-    const corrected = isAdvanced() && v.overrides ? `<span title="用户更正">已更正：${esc(overridesText(v.overrides, state.intents))}</span>` : "";
-    const note = v.note ? `<div class="note-card"><div class="small muted">屏幕卡片（不朗读）</div>${esc(v.note)}</div>` : "";
-    const bubbles = bubblesOf(v);
-    const pop = state.freshVariant === v.id && !state.popped.has(v.id);
-    if (pop) state.popped.add(v.id);
-    const delays = popDelays(bubbles);
-    const rows = bubbles.map((b, i) => `<div class="bubble-row ${pop ? "pop" : ""}" data-turn="${t.id}" data-part="${i}"
-        ${pop ? `style="animation-delay:${delays[i]}ms"` : ""}>
-        <div class="bubble" ${isAdvanced() ? `data-select="${t.id}" title="点击查看分析"` : ""}>${esc(b.say)}</div>
-        ${bubbles.length > 1 ? `<button class="linkbtn part-play" data-play="${t.id}" data-part="${i}"
-          title="播放这一条" aria-label="播放第 ${i + 1} 条">▶</button>` : ""}</div>`).join("");
-    const anyAudio = (v.audio_urls || []).some(Boolean) || v.audio_url;
-    parts.push(`<div class="msg bot ${isAdvanced() && t.id === state.selectedTurnId ? "selected" : ""}">
-      ${rows}${note}
-      <div class="meta">${isAdvanced() ? strategyChip(v, state.strategies) + guardChip(v) : ""}
-        <button class="linkbtn" data-play="${t.id}">${anyAudio ? (bubbles.length > 1 ? "依次播放" : "播放") : "合成语音"}</button>
-        ${versions} ${corrected}</div></div>`);
+    out.push(userMessage(t, adv), botMessages(t, adv));
   }
-  if (state.pending) {
-    parts.push(`<div class="msg user"><div class="bubble">${esc(state.pending)}</div></div>`);
-    parts.push(`<div class="msg bot thinking"><div class="bubble">思考中……</div></div>`);
-  } else if (state.failedTurn) {
-    const failed = state.failedTurn;
-    const retry = failed.retryable ? '<button type="button" class="linkbtn" data-retry-turn>重新发送</button>' : "";
-    parts.push(`<div class="msg user"><div class="bubble">${esc(failed.text || "语音消息")}</div>
-      <div class="meta" role="alert">${esc(failed.message)} ${retry}</div></div>`);
-  }
-  box.innerHTML = parts.join("");
-  box.scrollTop = box.scrollHeight;
+  const p = state.pendingUser?.instId === inst.id ? state.pendingUser : null;
+  const f = state.failedTurn?.instId === inst.id ? state.failedTurn : null;
+  if (p) out.push(localUserMessage(p, false));
+  else if (f) out.push(localUserMessage(f, true));
+  box.innerHTML = out.join("");
+  state.justShown.clear();
+  box.scrollTop = keepScroll && !nearBottom ? prevTop : box.scrollHeight;
+}
+
+/** 播放状态、加载状态和未播放红点只改 DOM，不重绘（避免打断弹出动画和滚动位置）。 */
+function markVoices() {
+  document.querySelectorAll("#messages [data-voice]").forEach((el) => {
+    const k = el.dataset.voice;
+    el.classList.toggle("playing", playback.current?.key === k);
+    el.classList.toggle("loading", state.loading === k);
+    const dot = el.parentElement.querySelector(".unread-dot");
+    if (dot && !state.unplayed.has(k)) dot.remove();
+  });
+}
+
+function selectTurn(turnId, { reveal = true } = {}) {
+  state.selectedTurnId = turnId;
+  document.querySelectorAll("#messages .turn-bot").forEach((el) => el.classList.toggle("selected", el.dataset.turn === turnId));
+  devpanel.switchTab("panel");
+  devpanel.renderPanel();
+  if (reveal) document.getElementById("app").classList.add("dev-open");
 }
 
 async function switchVersion(turnId, delta) {
@@ -251,594 +317,577 @@ async function switchVersion(turnId, delta) {
     await api.selectVariant(turnId, nv.id);
     t.selected_variant_id = nv.id;
     state.selectedTurnId = turnId;
-    renderAll();
+    interruptPlayback();
+    renderMessages({ keepScroll: true });
+    devpanel.renderPanel();
   } catch (e) {
     toast(e.message, true);
   }
 }
 
-// ------------------------------------------------------------ 发送与播放
-// state.busy 只覆盖“请求进行中”；播放不算 busy，新的操作会直接打断正在播放的语音。
-async function beginRequest(label) {
-  if (state.busy) {
-    toast("上一个请求还在处理，请稍候");
+// ------------------------------------------------------------ 发送与投递
+async function sendTurn({ text, audio }) {
+  const inst = state.instance;
+  if (!inst) return false;
+  const instId = inst.id;
+  if (state.busy.has(instId)) {
+    toast("对方还在回复上一条，请稍候");
     return false;
   }
-  state.busy = true;
+  state.busy.add(instId);
   interruptPlayback();
-  if (voice.continuous) await voice.pause(label);
-  else setMicState("processing", label);
-  return true;
-}
-
-/** 请求结束后：需要的话合成并播放（播放结束会恢复监听），否则直接恢复监听。 */
-async function endRequest(turnIdToSpeak) {
-  state.busy = false;
-  if (turnIdToSpeak && $("#autoplay").checked) await speak(turnIdToSpeak);
-  else await afterInteraction();
-}
-
-async function sendTurn({ text, audio }) {
-  if (!(await beginRequest("处理中……"))) return;
+  if (voice.continuous) await voice.pause();
+  if (state.failedTurn?.url) URL.revokeObjectURL(state.failedTurn.url);
   state.failedTurn = null;
-  state.pending = text || "（语音识别中……）";
+  const url = audio ? URL.createObjectURL(audio) : null;
+  state.pendingUser = { instId, text, audio, url, duration: audio ? wavSeconds(audio) : null };
   renderMessages();
   let turn;
   try {
-    turn = await api.postTurn(state.instance.id, { text, audio });
+    turn = await api.postTurn(instId, { text, audio });
   } catch (e) {
-    state.pending = null;
+    state.busy.delete(instId);
     const retryable = e.status === 502 || e.status === 503;
     const detail = audio && e.message.includes("没有识别到有效内容")
-      ? "录音已收到，但没有识别到文字。请打开麦克风设置，检测输入电平或换一个设备。" : e.message;
-    state.failedTurn = { text, audio, retryable, message: retryable ? e.message :
-      (e.status && e.status < 500 ? detail : "未能确认发送结果，请刷新查看对话记录。") };
-    renderMessages();
-    await endRequest(null);
+      ? "录音已收到，但没有识别到文字。可以在聊天信息的“麦克风设置”里检测输入" : e.message;
+    const message = retryable ? `发送失败：${e.message}`
+      : (e.status && e.status < 500 ? detail : "未能确认发送结果，请刷新查看聊天记录");
+    state.failedTurn = { ...state.pendingUser, retryable, message };
+    state.pendingUser = null;
+    if (isOpen(instId)) renderMessages();
+    maybeResume();
+    return true;
+  }
+  state.busy.delete(instId);
+  if (playback.current?.key === "local") interruptPlayback();
+  if (url) URL.revokeObjectURL(url);
+  state.pendingUser = null;
+  hooks.onActivity(instId);
+  const v = selectedVariant(turn);
+  if (v) state.delivering.set(v.id, { instId, shown: 0, play: autoplay() && isOpen(instId) });
+  if (isOpen(instId)) {
+    state.instance.turns.push(turn);
+    state.selectedTurnId = turn.id;
+    renderAll();
+    memoryPanel.refreshSoon();
+  }
+  if (v) deliver(v);
+  else maybeResume();
+  return true;
+}
+
+/**
+ * 投递一版回复：逐条合成，每合成好一条就显示这一条语音（并按需放进播放队列），全部显示后再显示屏幕备注。
+ * 下一条在上一条合成好后立即开始合成，和播放并行。投递不会被打断：停止播放、切换对话都不影响合成。
+ */
+async function deliver(v) {
+  const d = state.delivering.get(v.id);
+  const n = bubblesOf(v).length;
+  let next = synthPart(v, 0);
+  for (let i = 0; i < n; i++) {
+    let ok = true;
+    try { await next; } catch (e) {
+      ok = false;
+      d.error = e.message;
+      if (!state.failedParts.has(v.id)) state.failedParts.set(v.id, new Set());
+      state.failedParts.get(v.id).add(i);
+    }
+    if (i + 1 < n) {
+      next = synthPart(v, i + 1);
+      next.catch(() => {});
+    }
+    const key = partKey(v.id, i);
+    d.shown = i + 1;
+    if (ok) state.unplayed.add(key);
+    if (i + 1 === n) state.delivering.delete(v.id);
+    if (isOpen(d.instId)) {
+      state.justShown.add(key);
+      if (i + 1 === n && v.note) state.justShown.add(`${v.id}:note`);
+      renderMessages();
+      if (isAdvanced()) devpanel.refreshRenderInfo(v);
+      if (ok && d.play) enqueue({ key, vid: v.id, part: i });
+    } else {
+      hooks.onUnread(d.instId);
+    }
+  }
+  if (d.error && isOpen(d.instId)) {
+    toast(isAdvanced() ? `语音生成失败，已改为显示文字：${d.error}` : "语音生成失败，已改为显示文字。点红色感叹号可以重试", true);
+  }
+  maybeResume();
+}
+
+async function retryFailed() {
+  const f = state.failedTurn;
+  if (!f) return;
+  if (!f.retryable) {
+    toast(f.message);
     return;
   }
-  state.pending = null;
-  state.instance.turns.push(turn);
-  state.selectedTurnId = turn.id;
-  state.freshVariant = selectedVariant(turn)?.id || null;
-  renderAll();
-  memoryPanel.refreshSoon();
-  await endRequest(turn.id);
+  await sendTurn({ text: f.text, audio: f.audio });
+}
+
+async function retryPart(key) {
+  const [vid, part] = splitKey(key);
+  const [, v] = findVariant(vid);
+  if (!v) return;
+  const btn = document.querySelector(`[data-retry-part="${CSS.escape(key)}"]`);
+  if (btn) btn.disabled = true;
+  try {
+    await synthPart(v, part);
+  } catch (e) {
+    toast(`语音合成失败：${e.message}`, true);
+    if (btn) btn.disabled = false;
+    return;
+  }
+  state.failedParts.get(vid)?.delete(part);
+  renderMessages({ keepScroll: true });
+  interruptPlayback();
+  enqueue({ key, vid, part });
+}
+
+/** 请求、投递和播放都结束后，连续对话恢复监听。 */
+function maybeResume() {
+  if (state.busy.size || state.delivering.size || playback.running || playback.current) return;
+  afterInteraction();
 }
 
 async function afterInteraction() {
   if (voice.continuous) {
-    try { await voice.resume(); }
-    catch (err) {
+    try { await voice.resume(); } catch (err) {
       await voice.stopContinuous();
-      resetMicButtons();
-      setMicState("idle", micError(err));
+      toast(`连续对话已结束：${micError(err)}`, true);
     }
-  } else setMicState("idle", "麦克风未开启");
+  } else {
+    setCallState("idle");
+  }
 }
 
-/**
- * 为某轮当前选中的版本合成（如需要）并播放。多条消息逐条合成、按顺序连播：
- * 播放第 i 条时就开始合成第 i+1 条。part 指定只播放某一条；script 是用户在“配音脚本”里调整过的脚本。
- */
-async function speak(turnId, { script = null, part = null } = {}) {
-  const t = findTurn(turnId);
-  if (!t) return;
-  const v = selectedVariant(t);
-  const n = bubblesOf(v).length;
-  const order = part === null ? [...Array(n).keys()] : [part];
-  interruptPlayback();
-  const token = {};
-  state.playToken = token;
-  const label = !isAdvanced() || state.engineStatus === "running" ? "正在准备语音回复……" : "启动 TTS 引擎并合成中……";
-  const fetchPart = (i, withScript) => {
-    const ready = v.audio_urls?.[i] || (n === 1 && v.audio_url);
-    if (ready && !withScript) return Promise.resolve(ready);
-    return api.speech(v.id, withScript ? script : null, i).then((res) => {
-      Object.assign(v, res.variant);
-      state.engineStatus = "running";
-      return res.audio_url;
-    });
-  };
-  let next = fetchPart(order[0], Boolean(script));
-  for (let k = 0; k < order.length; k++) {
-    let url;
-    try {
-      if (!(v.audio_urls?.[order[k]]) || script) {
-        if (voice.continuous) await voice.pause(label);
-        else setMicState("processing", label);
-      }
-      url = await next;
-    } catch (e) {
-      toast(`语音合成失败：${e.message}`, true);
+// ------------------------------------------------------------ 播放
+function enqueue(item) {
+  playback.queue.push(item);
+  if (!playback.running) pump(playback.token);
+}
+
+async function pump(token) {
+  playback.running = true;
+  while (playback.queue.length && token === playback.token) {
+    const item = playback.queue.shift();
+    const finished = await playItem(item, token);
+    if (token !== playback.token) return;
+    if (!finished) {
+      playback.queue.length = 0;
       break;
     }
-    if (state.playToken !== token) return;  // 被新的操作打断
-    renderStatus();
-    renderMessages();
-    if (state.selectedTurnId === t.id && (k === 0 || script)) renderPanel();
-    // 播放这一条的同时合成下一条（编辑过的脚本已随第一条请求保存，后面各条直接用）
-    next = k + 1 < order.length ? fetchPart(order[k + 1], false) : null;
-    next?.catch(() => {});
-    const finished = await playUrl(url, { turnId, part: order[k], resume: false });
-    if (!finished || state.playToken !== token) return;
-    if (k + 1 < order.length) await sleep(250);  // 消息之间留一点间隔
+    if (playback.queue.length) await sleep(250);  // 消息之间留一点间隔
   }
-  if (state.playToken === token) state.playToken = null;
-  if (!state.busy) await afterInteraction();
+  if (token !== playback.token) return;
+  playback.running = false;
+  maybeResume();
 }
 
-/** 播放一段音频。返回 true 表示自然播完，false 表示被打断。resume=false 时播完不恢复麦克风监听。 */
-async function playUrl(url, { turnId = null, part = 0, resume = true } = {}) {
-  if (stopPlayback) stopPlayback();
-  if (voice.continuous) await voice.pause("角色说话中……");
-  setMicState("playing", "播放中……");
+/** 停止播放并清空队列；正在投递的回复之后出现时也不再自动播放。 */
+function interruptPlayback() {
+  playback.token++;
+  playback.queue.length = 0;
+  playback.running = false;
+  for (const d of state.delivering.values()) d.play = false;
+  if (playback.stop) playback.stop();
+}
+
+async function playItem(item, token) {
+  let url = item.url;
+  if (!url) {
+    const [, v] = findVariant(item.vid);
+    if (!v) return false;
+    url = audioUrl(v, item.part);
+    if (!url) {  // 以前的回复没有音频：先合成
+      state.loading = item.key;
+      markVoices();
+      if (voice.continuous) await voice.pause();
+      try {
+        url = await synthPart(v, item.part);
+      } catch (e) {
+        toast(`语音合成失败：${e.message}`, true);
+        return false;
+      } finally {
+        if (state.loading === item.key) state.loading = null;
+        markVoices();
+      }
+      renderMessages({ keepScroll: true });  // 时长有了
+      if (isAdvanced()) devpanel.refreshRenderInfo(v);
+      if (token !== playback.token) return false;
+    }
+  }
+  if (token !== playback.token) return false;
+  return playUrl(url, item.key);
+}
+
+/** 播放一段音频。返回 true 表示自然播完，false 表示被打断或被浏览器拦截。 */
+async function playUrl(url, key) {
+  if (voice.continuous) await voice.pause();
+  playback.current = { key };
+  setCallState("playing");
+  markVoices();
   player.src = url;
-  setSpeaking(turnId, part);
   const finished = await new Promise((resolve) => {
-    stopPlayback = () => { player.pause(); resolve(false); };
+    playback.stop = () => { player.pause(); resolve(false); };
     player.onended = () => resolve(true);
     player.onerror = () => resolve(true);
-    player.play().catch(() => {
-      toast("浏览器阻止了自动播放，请点击“播放”", true);
+    player.play().then(() => {
+      if (state.unplayed.delete(key)) markVoices();
+    }).catch((err) => {
+      if (err?.name === "NotAllowedError") toast("浏览器拦截了自动播放，点一下语音条即可播放");
       resolve(false);
     });
   });
-  stopPlayback = null;
-  setSpeaking(null);
-  if (resume && !state.busy) await afterInteraction();
+  playback.stop = null;
+  playback.current = null;
+  markVoices();
   return finished;
 }
 
-// ------------------------------------------------------------ 分析面板
-function slider(id, label, min, max, val, step = 1, field = "") {
-  return `<div class="slider-row"><span class="small">${label}</span>
-    <input type="range" id="${id}" min="${min}" max="${max}" step="${step}" value="${val}" ${field ? `data-f="${field}"` : ""}><span class="small">${val}</span></div>`;
-}
-
-function topIntent(p) {
-  return p && p.intents.length ? [...p.intents].sort((a, b) => b.confidence - a.confidence)[0] : null;
-}
-
-function guardSection(v) {
-  const g = v.guard;
-  if (!g) return "";
-  const inp = g.input;
-  const issues = g.output_issues || [];
-  const h = [`<section><h4>防护 <span class="kv">${esc(GUARD_ACTION_ZH[g.action] || g.action)}${g.attempts > 1 ? ` · 已检查 ${g.attempts} 稿` : ""}</span></h4>`];
-  if (inp.level === "safe" && !inp.categories.length) {
-    h.push(`<div class="small muted">输入：正常${inp.sources.length ? `（${esc(inp.sources.join("、"))}）` : ""}</div>`);
-  } else {
-    h.push(`<div class="small">输入判定：<b>${esc(GUARD_LEVEL_ZH[inp.level])}</b> · ${esc(inp.categories.map(guardCat).join("、"))}
-      ${inp.matches.length ? `<div class="muted">命中：${esc(inp.matches.join(" / "))}</div>` : ""}
-      ${inp.blocked_by_provider ? `<div class="warn-box">百炼内容安全拦截了输入</div>` : ""}</div>
-      <div class="caveat">这是对话语的自动判定，可能是玩笑或好奇，不代表对方心怀恶意；角色会在自己的身份和边界内回应。</div>`);
-  }
-  if (inp.stripped?.length) h.push(`<div class="small muted">已去掉伪造的角色标记：${esc(inp.stripped.join(" "))}</div>`);
-  const scope = { respond: "正常接话", clarify: "问清需求", decline: "婉拒代办" }[g.task_scope];
-  if (scope) h.push(`<div class="small">角色任务判断：${scope}</div>`);
-  if (g.task_scope === "decline") h.push(`<div class="small muted">判断有误时，可在上方更正意图后重新回应。</div>`);
-  if (issues.length) {
-    const sevZh = { fixed: "已自动修正", notice: "表达提醒", rewrite: "需重写", fallback: "需兜底" };
-    h.push(`<ul class="small">${issues.map((i) => `<li class="${i.severity === "fixed" || i.severity === "notice" ? "muted" : ""}">${esc(i.detail)}
-      <span class="kv">${i.kind === "scope_unavailable" && i.severity === "notice" ? "未完成审核" : sevZh[i.severity] || esc(i.severity)}</span></li>`).join("")}</ul>`);
-  } else {
-    h.push(`<div class="small muted">输出：适合朗读，没有发现出戏或泄露。</div>`);
-  }
-  h.push(`</section>`);
-  return h.join("");
-}
-
-function traceSection(v) {
-  const tr = v.memory_trace;
-  if (!tr) return "";
-  if (tr.mode === "window") {
-    return `<section><h4>本轮载入的记忆 <span class="kv">仅最近原文</span></h4>
-      <div class="small muted">使用最近 ${tr.recent_turns} 轮对话原文，不载入长期记忆。</div></section>`;
-  }
-  const items = tr.items.map((i) => `<li><span class="kv">${esc(LAYER_ZH[i.layer])}·${esc(TRACE_REASON_ZH[i.reason] || i.reason)}${i.score != null ? ` ${i.score.toFixed(2)}` : ""}</span>
-      ${esc(i.text)} ${i.layer !== "L3" ? `<button class="linkbtn" data-wrong="${esc(i.ref_id)}" title="删除这条记忆（可在记忆页恢复）">这条不对</button>` : ""}</li>`).join("");
-  return `<section><h4>本轮载入的记忆 <span class="kv">最近原文 ${tr.recent_turns} 轮</span></h4>
-    ${tr.gap_note ? `<div class="small">${esc(tr.gap_note)}</div>` : ""}
-    ${items ? `<ul class="small">${items}</ul>` : `<div class="small muted">没有载入长期记忆。</div>`}
-    <div class="kv">${Object.entries(tr.chars || {}).map(([k, n]) => `${k} ${n} 字`).join(" · ")}</div></section>`;
-}
-
-function renderPanel() {
-  if (!isAdvanced() || !state.health) return;
-  const panel = $("#panel");
-  const t = findTurn(state.selectedTurnId);
-  if (!t) {
-    panel.innerHTML = `<p class="muted">点击一条角色回复，查看声音证据、意图、不确定判断、回应策略、防护和本轮载入的记忆。</p>`;
+function tapVoice(key) {
+  if (playback.current?.key === key) {
+    interruptPlayback();
+    maybeResume();
     return;
   }
+  interruptPlayback();
+  if (key === "local") {
+    const p = state.pendingUser || state.failedTurn;
+    if (p?.url) enqueue({ key, url: p.url });
+    return;
+  }
+  if (key.startsWith("u:")) {
+    const t = findTurn(key.slice(2));
+    if (t?.user_audio_url) enqueue({ key, url: t.user_audio_url });
+    return;
+  }
+  const [vid, part] = splitKey(key);
+  const [t, v] = findVariant(vid);
+  if (!v) return;
+  if (isAdvanced() && t.id !== state.selectedTurnId) selectTurn(t.id, { reveal: false });
+  enqueue({ key, vid, part });
+  // 和微信一样：接着播放同一轮里后面还没播放的消息
+  for (let j = part + 1; j < bubblesOf(v).length; j++) {
+    const k = partKey(vid, j);
+    if (state.unplayed.has(k)) enqueue({ key: k, vid, part: j });
+  }
+}
+
+/** 从头播放某一轮的全部消息（开发者面板“播放当前”）。 */
+function playTurn(turnId) {
+  const t = findTurn(turnId);
+  if (!t) return;
   const v = selectedVariant(t);
-  const p = t.perception;
-  const ev = t.voice_evidence;
-  const plan = v.plan;
-  const h = [];
-
-  // 1. 声音证据
-  h.push(`<section><h4>声音证据 <span class="kv">${ev && ev.available ? esc(AGREEMENT_ZH[ev.agreement]) : ""}</span></h4>`);
-  if (ev && ev.available) {
-    h.push(`<div class="caveat">仅为声学线索${ev.simulated ? "（情境脚本模拟）" : ""}，可能有误，不代表对方真实的内心感受。</div>`);
-    for (const s of ev.ser_scores) {
-      h.push(`<div class="bar-row"><span>${esc(EMOTION_ZH[s.label] || s.label)}</span>
-        <div class="bar"><span style="width:${pct(s.prob)}"></span></div><span>${pct(s.prob)}</span></div>`);
-    }
-    h.push(`<ul class="small">${ev.observations.map((o) => `<li>${esc(o)}</li>`).join("")}</ul>`);
-  } else {
-    h.push(`<div class="muted small">文字输入，没有声音证据。</div>`);
-  }
-  h.push(`</section>`);
-
-  // 2-4. 文本线索、意图、不确定判断
-  if (p) {
-    h.push(`<section><h4>文本线索</h4><ul class="small">${p.text_cues.map((x) => `<li>${esc(x)}</li>`).join("") || "<li>无</li>"}</ul>
-      <div class="small">情绪推测：${esc(p.affect_hypothesis || "—")}
-      <span class="muted">（置信度 ${pct(p.affect_confidence)}，是推测不是事实）</span></div></section>`);
-    const top = topIntent(p);
-    h.push(`<section><h4>用户意图 ${p.corrected_by_user ? '<span class="kv">已由用户更正</span>' : ""}</h4>`);
-    for (const it of p.intents) {
-      h.push(`<label class="intent-row"><input type="radio" name="p-intent" value="${esc(it.label)}" ${top && it.label === top.label ? "checked" : ""}>
-        <span>${esc(state.intents[it.label] || it.label)}</span><span class="small">${pct(it.confidence)}</span>
-        ${it.evidence?.length ? `<span class="ev">${esc(it.evidence.join("；"))}</span>` : ""}</label>`);
-    }
-    h.push(`<label class="small">更正为其他意图：<select id="p-intent-other"><option value="">（不更正）</option>
-      ${Object.entries(state.intents).map(([k, n]) => `<option value="${esc(k)}">${esc(n)}</option>`).join("")}</select></label></section>`);
-    const risks = p.risk_flags.filter((f) => !f.startsWith("manipulation:"));
-    h.push(`<section><h4>不确定判断</h4><ul class="small">${p.uncertainties.map((u) => `<li>${esc(u)}</li>`).join("") || "<li>无</li>"}</ul>
-      ${risks.length ? `<div class="warn-box small">风险信号：${esc(risks.join("；"))}</div>` : ""}</section>`);
-  }
-
-  // 5. 防护、记忆
-  h.push(guardSection(v));
-  h.push(traceSection(v));
-
-  // 6. 回应策略
-  h.push(`<section><h4>回应策略</h4>`);
-  const rows = modelRows(state.instance.llm, v.models);
-  if (rows.length && usesGemini(state.instance.llm)) {
-    h.push(`<div class="small muted">本轮模型：${rows.map((r) => `${esc(r.stage)} ${esc(r.model)}`).join(" · ")}</div>`);
-    for (const r of rows.filter((x) => x.fellBack)) {
-      h.push(`<div class="warn-box small">本轮 Gemini 不可用，${esc(r.stage)}改用了千问。</div>`);
-    }
-  }
-  if (plan) {
-    h.push(`<label>策略 <select id="p-strategy">${state.strategies.map((s) =>
-      `<option value="${s.id}" ${s.id === plan.primary ? "selected" : ""}>${esc(s.name)}（${s.id}）</option>`).join("")}</select></label>
-      <div class="small">${esc(plan.rationale)}</div>
-      ${plan.rule_notes.length ? `<div class="rule-notes">规则层：${esc(plan.rule_notes.join("；"))}</div>` : ""}
-      <label class="small">要点（每行一条）<textarea id="p-keypoints">${esc(plan.key_points.join("\n"))}</textarea></label>
-      <label class="small">避免（每行一条）<textarea id="p-avoid">${esc(plan.avoid.join("\n"))}</textarea></label>
-      <label class="small">追问的问题<input id="p-question" value="${esc(plan.question_to_ask || "")}"></label>`);
-  } else {
-    h.push(`<div class="muted small">这条回复没有记录策略。</div>`);
-  }
-  h.push(`<label class="small">额外要求<input id="p-extra" placeholder="例如：更简短一点 / 多一点幽默"></label>
-    <div class="btn-row"><button class="btn primary" id="btn-regen">重新回应</button></div></section>`);
-
-  // 7. 配音脚本（配音导演的结果，可以逐段调整后重新合成；引擎和音色由实例锁定）
-  h.push(scriptSection(v));
-
-  panel.innerHTML = h.join("");
-  panel.querySelectorAll("input[type=range]").forEach((el) => {
-    el.addEventListener("input", () => { el.nextElementSibling.textContent = el.value; });
-  });
-  $("#btn-regen").addEventListener("click", () => regenerate(t, v));
-  $("#btn-resynth")?.addEventListener("click", () => resynth(t, v));
-  $("#btn-play")?.addEventListener("click", () => speak(t.id));
+  interruptPlayback();
+  bubblesOf(v).forEach((_, i) => enqueue({ key: partKey(v.id, i), vid: v.id, part: i }));
 }
 
-function collectOverrides(t, v) {
-  const o = {};
-  const p = t.perception;
-  const other = $("#p-intent-other")?.value;
-  const radio = document.querySelector("input[name=p-intent]:checked")?.value;
-  const top = topIntent(p);
-  if (other) o.intent = other;
-  else if (radio && top && radio !== top.label) o.intent = radio;
-
-  const plan = v.plan;
-  if (plan) {
-    const st = $("#p-strategy").value;
-    if (st !== plan.primary) o.strategy = st;
-    const lines = (sel) => $(sel).value.split("\n").map((s) => s.trim()).filter(Boolean);
-    const patch = {};
-    const kp = lines("#p-keypoints");
-    const av = lines("#p-avoid");
-    const q = $("#p-question").value.trim();
-    if (JSON.stringify(kp) !== JSON.stringify(plan.key_points)) patch.key_points = kp;
-    if (JSON.stringify(av) !== JSON.stringify(plan.avoid)) patch.avoid = av;
-    if (q !== (plan.question_to_ask || "")) patch.question_to_ask = q;
-    if (Object.keys(patch).length) o.plan_patch = patch;
+// ------------------------------------------------------------ 开发者面板的回调
+async function regenerate(t, overrides) {
+  const instId = state.instance.id;
+  if (state.busy.has(instId)) {
+    toast("上一个请求还在处理，请稍候");
+    return false;
   }
-  const extra = $("#p-extra").value.trim();
-  if (extra) o.extra_instruction = extra;
-  return o;
-}
-
-async function regenerate(t, v) {
-  const overrides = collectOverrides(t, v);
-  if (!(await beginRequest("重新回应中……"))) return;
-  const btn = $("#btn-regen");
-  btn.disabled = true;
-  btn.textContent = "生成中……";
-  let ok = false;
+  state.busy.add(instId);
+  interruptPlayback();
+  if (voice.continuous) await voice.pause();
+  let nv;
   try {
-    const nv = await api.regenerate(t.id, overrides);
-    await refreshInstance();
-    state.selectedTurnId = t.id;
-    state.freshVariant = nv?.id || null;
-    renderAll();
-    ok = true;
+    nv = await api.regenerate(t.id, overrides);
   } catch (e) {
+    state.busy.delete(instId);
     toast(`重新回应失败：${e.message}`, true);
-    renderPanel();
+    maybeResume();
+    return false;
   }
-  await endRequest(ok ? t.id : null);
-}
-
-function inlineEditor(g, cue, caps) {
-  const choices = (tags) => Object.entries(tags)
-    .map(([tag, name]) => `<option value="${esc(tag)}">${esc(name)}</option>`).join("");
-  const text = g.inline_text ?? cue?.tagged_text ?? g.text;
-  return `<label class="small">句中读法
-      <textarea rows="3" data-f="inline_text" spellcheck="false">${esc(text)}</textarea></label>
-    <div class="seg-grid">
-      <select aria-label="插入情绪" data-inline-tag><option value="">插入情绪</option>${choices(caps.inline_controls)}</select>
-      <select aria-label="插入非语言声音" data-inline-tag><option value="">插入声音</option>${choices(caps.inline_sounds)}</select>
-      <button type="button" class="btn ghost" data-clear-tags>清除标签</button>
-    </div>`;
-}
-
-function insertInlineTag(select) {
-  const field = select.closest(".seg-row").querySelector('[data-f="inline_text"]');
-  const pos = field.selectionStart;
-  field.setRangeText(`[${select.value}]`, pos, pos, "end");
-  select.value = "";
-  field.focus();
-}
-
-function scriptSection(v) {
-  const inst = state.instance;
-  const head = `<h4>配音脚本 <span class="kv">${esc(engineLabel(state.engines, inst.tts.engine))} · ${esc(inst.tts.voice_id)}（已锁定）</span></h4>`;
-  const sc = v.speech_script;
-  if (!sc) {
-    if (!state.scriptLoading.has(v.id)) loadScript(v);
-    return `<section>${head}<div class="muted small">配音导演正在生成脚本……</div></section>`;
+  state.busy.delete(instId);
+  state.delivering.set(nv.id, { instId, shown: 0, play: autoplay() && isOpen(instId) });
+  const turn = isOpen(instId) ? findTurn(t.id) : null;
+  if (turn) {
+    turn.variants.push(nv);
+    turn.selected_variant_id = nv.id;
+    state.selectedTurnId = turn.id;
+    renderAll();
   }
-  const emoOpts = (cur) => Object.entries(SPEECH_EMOTION_ZH).map(([k, n]) => `<option value="${k}" ${k === cur ? "selected" : ""}>${n}</option>`).join("");
-  const nvOpts = (cur) => `<option value="">无</option>` + Object.entries(NONVERBAL_ZH)
-    .map(([k, n]) => `<option value="${k}" ${k === cur ? "selected" : ""}>${n}</option>`).join("");
-  const caps = state.engines.find((e) => e.id === inst.tts.engine)?.caps;
-  const inline = Boolean(caps?.inline_controls);
-  const multi = bubblesOf(v).length > 1;
-  const rows = sc.segments.map((g, i) => `<div class="seg-row" data-seg="${i}">
-      <div class="seg-text">${multi ? `<span class="chip">第 ${(g.part || 0) + 1} 条</span> ` : ""}${i + 1}. ${esc(g.text)}</div>
-      <label class="small">风格<input data-f="style" maxlength="24" value="${esc(g.style)}"></label>
-      <div class="seg-grid">
-        <label class="small">情绪<select data-f="emotion">${emoOpts(g.emotion)}</select></label>
-        ${inline ? "" : `<label class="small">非语言<select data-f="nonverbal">${nvOpts(g.nonverbal)}</select></label>`}
-        <label class="small">停顿 ms<input data-f="pause_after_ms" type="number" min="0" max="1000" step="50" value="${g.pause_after_ms}"></label>
-      </div>
-      ${slider(`s-int-${i}`, "强度", 0, 0.6, g.emotion_intensity, 0.05, "emotion_intensity")}
-      ${slider(`s-spd-${i}`, "语速", 0.85, 1.15, g.speed, 0.01, "speed")}
-      ${inline ? inlineEditor(g, sc.cues?.items?.[i], caps) :
-        `<label class="small">强调词（逗号分隔，最多 2 个）<input data-f="emphasis" value="${esc((g.emphasis || []).join("，"))}"></label>`}
-    </div>`).join("");
-  const renders = (v.audio_parts || []).map((a) => a?.render).filter(Boolean);
-  if (!renders.length && v.render) renders.push(v.render);
-  const renderInfo = renders.map((r, i) => `<div class="kv">${renders.length > 1 ? `第 ${i + 1} 条` : "已合成"}：${r.duration_s}s · 推理 ${r.infer_ms}ms · RTF ${r.rtf}
-      ${r.segments?.length ? ` · ${r.segments.length} 次合成` : ""}
-      ${r.notes?.length ? `<br>${esc(r.notes.join("；"))}` : ""}
-      ${r.dropped?.length ? `<br>该引擎不支持（已忽略）：${esc(r.dropped.join("、"))}` : ""}</div>`).join("");
-  const cues = sc.cues ? `<details><summary class="small muted">配音输入转换（${esc(sc.cues.profile)}）</summary><ul class="small">
-      ${sc.cues.items.map((c, i) => `<li>${i + 1}. ${esc(c.tagged_text || c.instruction || (c.emo_weights ? Object.entries(c.emo_weights).filter(([, x]) => x > 0).map(([k, x]) => `${k} ${x}`).join("，") : "（用确定性映射）"))}
-        ${c.instruction && c.tagged_text ? `<br><span class="muted">${esc(c.instruction)}</span>` : ""}</li>`).join("")}
-      ${sc.cues.notes.map((n) => `<li class="muted">${esc(n)}</li>`).join("")}</ul></details>` : "";
-  return `<section>${head}
-    <div class="small muted">导演：${esc(DIRECTOR_ZH[sc.director] || sc.director)} · 引擎能力：${esc(capsText(caps))}</div>
-    ${sc.notes?.length ? `<details><summary class="small muted">校验记录 ${sc.notes.length}</summary><ul class="small">${sc.notes.map((n) => `<li>${esc(n)}</li>`).join("")}</ul></details>` : ""}
-    ${cues}
-    ${inline ? '<div class="small muted">把光标放在转折或发声处，再选标签。保留原台词，每条消息最多插入一个声音。</div>' : ""}
-    ${rows}
-    <div class="btn-row"><button class="btn" id="btn-resynth">按脚本重新合成</button>
-      ${renders.length ? `<button class="btn ghost" id="btn-play">播放当前</button>` : ""}</div>
-    ${renderInfo}
-    <div class="kv">${esc(fmtLatency(v.latency_ms))}</div></section>`;
+  deliver(nv);
+  return true;
 }
 
-async function loadScript(v) {
-  state.scriptLoading.add(v.id);
+/** 按开发者面板里改过的配音脚本重新合成（第一条带上脚本，其余各条播放时再合成），然后从头播放。 */
+async function resynth(t, v, script) {
+  interruptPlayback();
+  const key = partKey(v.id, 0);
+  state.loading = key;
+  markVoices();
+  const btn = $("#btn-resynth");
+  if (btn) btn.disabled = true;
   try {
-    v.speech_script = await api.script(v.id);
-    if (selectedVariant(findTurn(state.selectedTurnId) || { variants: [] })?.id === v.id) renderPanel();
+    await synthPart(v, 0, script);
   } catch (e) {
-    toast(`配音脚本生成失败：${e.message}`, true);
+    toast(`语音合成失败：${e.message}`, true);
+    return;
   } finally {
-    state.scriptLoading.delete(v.id);
+    state.loading = null;
+    if (btn) btn.disabled = false;
+    markVoices();
   }
+  state.failedParts.delete(v.id);
+  renderMessages({ keepScroll: true });
+  devpanel.renderPanel();
+  playTurn(t.id);
 }
 
-function collectScript(v) {
-  const sc = JSON.parse(JSON.stringify(v.speech_script));
-  document.querySelectorAll("#panel .seg-row").forEach((row) => {
-    const g = sc.segments[Number(row.dataset.seg)];
-    row.querySelectorAll("[data-f]").forEach((el) => {
-      const f = el.dataset.f;
-      if (f === "emphasis") g.emphasis = el.value.split(/[,，、\s]+/).map((x) => x.trim()).filter(Boolean).slice(0, 2);
-      else if (f === "nonverbal") g.nonverbal = el.value || null;
-      else if (["emotion_intensity", "speed", "pause_after_ms"].includes(f)) g[f] = Number(el.value);
-      else g[f] = el.value;
-    });
-  });
-  return sc;
+// ------------------------------------------------------------ 输入区、按住说话、连续对话
+function setInputMode(mode) {
+  const voiceMode = mode === "voice";
+  prefs.set("eqrole.inputMode", voiceMode ? "voice" : "text");
+  document.querySelector(".composer").classList.toggle("voice-mode", voiceMode);
+  $("#text-form").hidden = voiceMode;
+  $("#ptt").hidden = !voiceMode;
+  $("#btn-input-mode").setAttribute("aria-label", voiceMode ? "切换到键盘输入" : "切换到语音输入");
 }
 
-async function resynth(t, v) {
-  if (!v.speech_script) return;
-  await speak(t.id, { script: collectScript(v) });
+function syncSend() {
+  $("#btn-send").classList.toggle("show", Boolean($("#text-input").value.trim()));
 }
 
-async function markWrong(memoryId) {
-  if (!confirm("删除这条记忆？之后的回复不会再用到它（可以在“记忆”页恢复）。")) return;
-  try {
-    await api.deleteMemory(memoryId);
-    toast("已删除，可以在“记忆”页恢复");
-    memoryPanel.refresh();
-  } catch (e) {
-    toast(e.message, true);
+/** 连续对话状态栏。处理请求期间只显示“连续对话中”，不显示“思考”。 */
+function setCallState(st) {
+  const on = Boolean(voice?.continuous);
+  $("#call-bar").hidden = !on;
+  $("#btn-call").classList.toggle("on", on);
+  $("#btn-call").setAttribute("aria-pressed", String(on));
+  if (on) {
+    $("#call-state").textContent = { listening: "连续对话中 · 正在听", speaking: "连续对话中 · 正在听你说",
+      playing: "连续对话中 · 对方说话中" }[st] || "连续对话中";
   }
-}
-
-// ------------------------------------------------------------ 麦克风
-function setMicState(st, text) {
-  $("#mic-dot").className = `mic-dot ${st}`;
-  $("#mic-state").textContent = text || "";
   $("#mic-settings-controls").disabled = st !== "idle";
   if (st !== "idle") microphone?.stopCheck("检测已结束。");
 }
 
-function resetMicButtons() {
-  $("#mic-toggle").textContent = "开始连续语音对话";
-  $("#mic-toggle").classList.remove("on");
-  $("#ptt").disabled = false;
-}
-
-async function toggleContinuous() {
-  const btn = $("#mic-toggle");
-  if (state.busy || voice.ptt) return;
+async function toggleCall() {
+  if (!state.instance || voice.ptt) return;
   if (voice.continuous) {
     await voice.stopContinuous();
-    resetMicButtons();
+    setCallState("idle");
     return;
   }
-  btn.disabled = $("#ptt").disabled = true;
+  const btn = $("#btn-call");
+  btn.disabled = true;
   try {
     await voice.startContinuous();
-    btn.textContent = "结束连续对话";
-    btn.classList.add("on");
-    $("#ptt").disabled = true;
+    toast("连续对话已开启，直接说话就行");
   } catch (e) {
-    resetMicButtons();
-    setMicState("idle", `无法开启连续对话：${micError(e)}`);
+    toast(`无法开启连续对话：${micError(e)}`, true);
   } finally {
     btn.disabled = false;
   }
+  if (!voice.continuous) {
+    setCallState("idle");
+    return;
+  }
+  if (state.busy.size || state.delivering.size || playback.running) await voice.pause();
+  setCallState(playback.current ? "playing" : "listening");
 }
 
 function bindPushToTalk() {
   const btn = $("#ptt");
+  const overlay = $("#ptt-overlay");
   let starting = null;
-  let activePointer = null;
+  let pointer = null;
+  let startY = 0;
+  let cancel = false;
+  let raf = 0;
 
+  function setCancel(c) {
+    cancel = c;
+    overlay.classList.toggle("cancel", c);
+    $("#ptt-hint").textContent = c ? "松开手指，取消发送" : "松开 发送 · 上滑 取消";
+    btn.textContent = c ? "松开 取消" : "松开 发送";
+  }
+  function meter() {
+    const chunks = voice.ptt?.chunks;
+    if (chunks?.length) {
+      let sum = 0;
+      let n = 0;
+      for (const c of chunks.slice(-8)) for (const s of c) { sum += s * s; n++; }
+      const db = 10 * Math.log10(Math.max(1e-10, sum / Math.max(1, n)));
+      $("#ptt-bars").style.setProperty("--lvl", Math.min(1, Math.max(0.1, (db + 55) / 40)).toFixed(2));
+    }
+    raf = requestAnimationFrame(meter);
+  }
+  function show() {
+    setCancel(false);
+    overlay.hidden = false;
+    btn.classList.add("active");
+    raf = requestAnimationFrame(meter);
+  }
+  function hide() {
+    overlay.hidden = true;
+    btn.classList.remove("active");
+    btn.textContent = "按住 说话";
+    cancelAnimationFrame(raf);
+    $("#ptt-bars").style.removeProperty("--lvl");
+  }
   function start() {
-    if (state.busy || voice.continuous || starting) return;
-    $("#mic-toggle").disabled = true;
-    starting = voice.startPTT().then(() => true).catch(err => {
-      setMicState("idle", `无法打开麦克风：${micError(err)}`);
+    if (!state.instance || starting) return false;
+    if (voice.continuous) {
+      toast("连续对话中，直接说话就行");
+      return false;
+    }
+    if (state.busy.has(state.instance.id)) {
+      toast("对方还在回复上一条，请稍候");
+      return false;
+    }
+    interruptPlayback();
+    show();
+    starting = voice.startPTT().then(() => true).catch((err) => {
+      toast(`无法打开麦克风：${micError(err)}`, true);
       return false;
     });
+    return true;
   }
-
   async function stop(send) {
     if (!starting) return;
     const ready = await starting;
     starting = null;
-    $("#mic-toggle").disabled = false;
-    if (!ready) return;
+    hide();
+    if (!ready) {
+      setCallState("idle");
+      return;
+    }
     const wav = await voice.stopPTT();
     if (wav && send) await sendTurn({ audio: wav });
-    else setMicState("idle", send ? "录音太短，已取消" : "录音已取消");
+    else {
+      setCallState("idle");
+      if (send) toast("说话时间太短");
+    }
   }
 
-  btn.addEventListener("pointerdown", event => {
-    if (!event.isPrimary || event.button !== 0 || starting) return;
+  btn.addEventListener("pointerdown", (event) => {
+    if (!event.isPrimary || event.button !== 0 || pointer !== null) return;
     event.preventDefault();
-    activePointer = event.pointerId;
-    btn.setPointerCapture(activePointer);
-    start();
+    if (!start()) return;
+    pointer = event.pointerId;
+    startY = event.clientY;
+    btn.setPointerCapture(pointer);
+  });
+  btn.addEventListener("pointermove", (event) => {
+    if (event.pointerId === pointer) setCancel(startY - event.clientY > 60);
   });
   function release(event) {
-    if (event.pointerId !== activePointer) return;
-    activePointer = null;
-    stop(event.type === "pointerup");
+    if (event.pointerId !== pointer) return;
+    pointer = null;
+    stop(event.type === "pointerup" && !cancel);
   }
   btn.addEventListener("pointerup", release);
   btn.addEventListener("lostpointercapture", release);
   btn.addEventListener("pointercancel", release);
-  btn.addEventListener("keydown", event => {
-    if (event.code !== "Space" || activePointer !== null) return;
+  btn.addEventListener("contextmenu", (event) => event.preventDefault());
+  btn.addEventListener("keydown", (event) => {
+    if (event.code !== "Space" || pointer !== null) return;
     event.preventDefault();
     if (!event.repeat) start();
   });
-  btn.addEventListener("keyup", event => {
-    if (event.code === "Space" && activePointer === null) {
+  btn.addEventListener("keyup", (event) => {
+    if (event.code === "Space" && pointer === null) {
       event.preventDefault();
       stop(true);
     }
   });
 }
 
-// ------------------------------------------------------------ 事件绑定
-function switchTab(tab) {
-  state.tab = tab;
-  document.querySelectorAll(".tab").forEach((b) => b.classList.toggle("active", b.dataset.tab === tab));
-  $("#panel").classList.toggle("hidden", tab !== "panel");
-  $("#memory-panel").classList.toggle("hidden", tab !== "memory-panel");
-  memoryPanel.visible = isAdvanced() && tab === "memory-panel";
-  if (memoryPanel.visible) memoryPanel.refresh();
+// ------------------------------------------------------------ 聊天信息
+function openInfo() {
+  const i = state.instance;
+  if (!i) return;
+  const c = i.card;
+  const sc = catalog.scenario(i.scenario_id);
+  const list = (title, items) => items?.length
+    ? `<div class="small muted">${title}</div><ul class="small">${items.map((x) => `<li>${esc(x)}</li>`).join("")}</ul>` : "";
+  $("#info-body").innerHTML = `<div class="info-head">${avatar(i.label, i.card_id, "lg")}
+      <div><div class="info-name">${esc(i.label)}</div><div class="small muted">${esc(c.name)} · ${esc(c.identity)}</div></div></div>
+    <details class="info-row"><summary>角色设定</summary><p class="small">${esc(c.persona)}</p>
+      ${list("说话风格", c.speaking_style)}${list("边界", c.boundaries)}</details>
+    ${sc ? `<div class="info-row"><div class="small muted">情境</div><div>${esc(sc.title)}</div>
+      ${sc.background ? `<div class="small muted">${esc(sc.background)}</div>` : ""}</div>` : ""}`;
+  $("#autoplay").checked = autoplay();
+  $("#link-export").href = api.exportUrl(i.id) + (isAdvanced() ? "" : "?annotate=false");
+  $("#link-export").setAttribute("download", `${i.label}.md`);
+  $("#info-drawer").showModal();
 }
 
+async function deleteChat() {
+  const i = state.instance;
+  if (!i) return;
+  if (!confirm(`删除和“${i.label}”的对话？聊天记录、记忆和语音会一起删除，不能恢复。`)) return;
+  try {
+    await api.deleteInstance(i.id);
+  } catch (e) {
+    toast(e.message, true);
+    return;
+  }
+  $("#info-drawer").close();
+  hooks.onDeleted(i.id);
+}
+
+// ------------------------------------------------------------ 事件绑定
 function bindEvents() {
   $("#text-form").addEventListener("submit", (e) => {
     e.preventDefault();
-    const text = $("#text-input").value.trim();
-    if (!text) return;
-    if (!state.busy) $("#text-input").value = "";
+    const input = $("#text-input");
+    const text = input.value.trim();
+    if (!text || !state.instance) return;
+    if (state.busy.has(state.instance.id)) {
+      toast("对方还在回复上一条，请稍候");
+      return;
+    }
+    input.value = "";
+    syncSend();
     sendTurn({ text });
   });
-  $("#mic-toggle").addEventListener("click", toggleContinuous);
+  $("#text-input").addEventListener("input", syncSend);
+  $("#btn-input-mode").addEventListener("click", () => {
+    const toText = document.querySelector(".composer").classList.contains("voice-mode");
+    setInputMode(toText ? "text" : "voice");
+    if (toText) $("#text-input").focus();
+  });
   bindPushToTalk();
-  document.querySelectorAll(".tab").forEach((b) => b.addEventListener("click", () => switchTab(b.dataset.tab)));
-  $("#panel").addEventListener("change", (e) => {
-    if (e.target.matches("[data-inline-tag]") && e.target.value) insertInlineTag(e.target);
-  });
-  $("#panel").addEventListener("click", (e) => {
-    const clear = e.target.closest("[data-clear-tags]");
-    if (clear) {
-      const row = clear.closest(".seg-row");
-      const v = selectedVariant(findTurn(state.selectedTurnId));
-      const field = row.querySelector('[data-f="inline_text"]');
-      field.value = v.speech_script.segments[Number(row.dataset.seg)].text;
-      field.focus();
-      return;
-    }
-    const el = e.target.closest("[data-wrong]");
-    if (el) markWrong(el.dataset.wrong);
-  });
-  $("#messages").addEventListener("click", (e) => {
-    if (e.target.closest("[data-retry-turn]") && state.failedTurn?.retryable) {
-      sendTurn(state.failedTurn);
-      return;
-    }
-    const el = e.target.closest("[data-select],[data-play],[data-play-url],[data-ver]");
+  $("#btn-call").addEventListener("click", toggleCall);
+  $("#call-end").addEventListener("click", toggleCall);
+  $("#btn-back").addEventListener("click", () => hooks.onBack());
+  $("#btn-info").addEventListener("click", openInfo);
+  $("#chat-name").addEventListener("click", openInfo);
+  $("#info-close").addEventListener("click", () => $("#info-drawer").close());
+  $("#info-drawer").addEventListener("click", (e) => { if (e.target === e.currentTarget) e.currentTarget.close(); });
+  $("#autoplay").addEventListener("change", (e) => prefs.set("eqrole.autoplay", e.target.checked));
+  $("#btn-delete-chat").addEventListener("click", deleteChat);
+  $("#btn-devpanel").addEventListener("click", () => document.getElementById("app").classList.toggle("dev-open"));
+  $("#dev-close").addEventListener("click", () => document.getElementById("app").classList.remove("dev-open"));
+
+  const box = $("#messages");
+  box.addEventListener("click", (e) => {
+    const el = e.target.closest("[data-voice],[data-transcript],[data-retry-turn],[data-retry-part],[data-select],[data-ver],[data-profile]");
     if (!el) return;
-    if (el.dataset.select) {
-      state.selectedTurnId = el.dataset.select;
-      renderMessages();
-      renderPanel();
-      if (state.tab !== "panel") switchTab("panel");
-    } else if (el.dataset.play) {
-      speak(el.dataset.play, { part: el.dataset.part != null ? Number(el.dataset.part) : null });
-    } else if (el.dataset.playUrl) {
-      interruptPlayback();
-      playUrl(el.dataset.playUrl);
-    } else if (el.dataset.ver) {
-      switchVersion(el.dataset.ver, Number(el.dataset.delta));
-    }
+    if (el.dataset.voice !== undefined) tapVoice(el.dataset.voice);
+    else if (el.dataset.transcript) {
+      toggleTranscript(el.dataset.transcript);
+      renderMessages({ keepScroll: true });
+    } else if (el.dataset.retryTurn !== undefined) retryFailed();
+    else if (el.dataset.retryPart) retryPart(el.dataset.retryPart);
+    else if (el.dataset.select) selectTurn(el.dataset.select);
+    else if (el.dataset.ver) switchVersion(el.dataset.ver, Number(el.dataset.delta));
+    else openInfo();
+  });
+  // 右键（安卓上是长按）语音条，直接转文字
+  box.addEventListener("contextmenu", (e) => {
+    const el = e.target.closest("[data-voice]");
+    if (!el || el.dataset.voice === "local") return;
+    e.preventDefault();
+    toggleTranscript(el.dataset.voice);
+    renderMessages({ keepScroll: true });
   });
 }
-
-init();

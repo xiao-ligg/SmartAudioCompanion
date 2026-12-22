@@ -2,86 +2,9 @@
 <html lang="zh-CN">
 <head>
   <meta charset="utf-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>对话 · 语音陪伴</title>
-  <link rel="stylesheet" href="css/style.css">
-  <!-- 浏览器端 VAD（Silero），用于连续语音对话；加载失败时可用“按住说话” -->
-  <script src="https://cdn.jsdelivr.net/npm/onnxruntime-web@1.22.0/dist/ort.wasm.min.js"></script>
-  <script src="https://cdn.jsdelivr.net/npm/@ricky0123/vad-web@0.0.31/dist/bundle.min.js"></script>
-  <script type="module" src="js/v2/chat.js"></script>
+  <title>语音陪伴</title>
+  <!-- 聊天页已并入 index.html，旧链接 chat.html?instance=… 跳转过去 -->
+  <script>location.replace("index.html" + location.search + location.hash);</script>
 </head>
-<body>
-<header class="topbar">
-  <div class="brand">语音陪伴</div>
-  <div data-advanced id="status" class="status"></div>
-  <nav><a href="index.html">我的对话</a></nav>
-  <label class="view-switch"><input id="view-toggle" type="checkbox" role="switch" aria-label="高级模式">
-    <span class="view-track" aria-hidden="true"></span><span id="view-label">简洁模式</span></label>
-</header>
-
-<main class="layout">
-  <aside data-advanced class="col left">
-    <section class="card">
-      <h3>角色实例 <span class="badge lock" title="音色与基础设定在创建时锁定">设定已锁定</span></h3>
-      <div id="inst-info" class="role-card"></div>
-    </section>
-
-    <section class="card hidden" id="scenario-card">
-      <h3>情境</h3>
-      <div id="scenario-info" class="muted small"></div>
-    </section>
-
-    <section class="card">
-      <h3>语音</h3>
-      <label class="check"><input type="checkbox" id="autoplay" checked> 自动合成并播放回复</label>
-    </section>
-
-    <section class="card small">
-      <a href="index.html">← 返回实例列表</a><br>
-      <a id="link-export" href="#" download>导出对话脚本（Markdown）</a>
-    </section>
-  </aside>
-
-  <section class="col chat">
-    <h2 id="chat-name" data-simple></h2>
-    <div id="messages" class="messages"></div>
-    <div class="composer">
-      <details class="mic-settings">
-        <summary>麦克风设置</summary>
-        <fieldset id="mic-settings-controls">
-          <label>输入设备 <select id="mic-device"><option value="">浏览器默认麦克风</option></select></label>
-          <label class="check"><input id="mic-processing" type="checkbox" checked> 回声消除、降噪与自动增益</label>
-          <div class="mic-check-row">
-            <button id="mic-check" type="button" class="btn ghost">检测输入</button>
-            <meter id="mic-level" min="0" max="1" value="0" aria-label="麦克风输入电平"></meter>
-            <span id="mic-check-status" class="small muted" role="status">说一句话，查看输入电平。</span>
-          </div>
-          <audio id="mic-check-replay" aria-label="回听本次检测的对话录音" controls hidden></audio>
-        </fieldset>
-      </details>
-      <div class="mic-row">
-        <button id="mic-toggle" class="mic">开始连续语音对话</button>
-        <button id="ptt" class="btn ghost" title="按住录音，松开发送">按住说话</button>
-        <span class="mic-dot" id="mic-dot"></span>
-        <span id="mic-state" class="muted small">麦克风未开启</span>
-      </div>
-      <form id="text-form" class="text-row">
-        <input id="text-input" aria-label="消息" placeholder="也可以直接打字……" autocomplete="off">
-        <button class="btn primary" type="submit">发送</button>
-      </form>
-    </div>
-  </section>
-
-  <aside data-advanced class="col right">
-    <div class="tabs">
-      <button class="tab active" data-tab="panel">本轮分析</button>
-      <button class="tab" data-tab="memory-panel">记忆</button>
-    </div>
-    <div id="panel" class="panel"><p class="muted">点击一条角色回复，查看声音证据、意图、不确定判断、回应策略、防护和本轮载入的记忆。</p></div>
-    <div id="memory-panel" class="panel hidden"></div>
-  </aside>
-</main>
-
-<div id="toast" class="toast hidden"></div>
-</body>
+<body><a href="index.html">打开语音陪伴</a></body>
 </html>

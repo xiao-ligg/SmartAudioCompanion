@@ -1,3 +1,4 @@
+// 标准模式 / 开发者模式（localStorage 的键和值沿用旧版：simple / advanced）
 const key = "eqrole.viewMode";
 
 export function isAdvanced() {
@@ -6,11 +7,10 @@ export function isAdvanced() {
 
 export function bindViewMode(onChange) {
   const toggle = document.getElementById("view-toggle");
-  const label = document.getElementById("view-label");
   function apply(advanced) {
     document.documentElement.dataset.view = advanced ? "advanced" : "simple";
     toggle.checked = advanced;
-    label.textContent = advanced ? "高级模式" : "简洁模式";
+    document.querySelectorAll("[data-mode-name]").forEach((el) => { el.textContent = advanced ? "开发者模式" : "标准模式"; });
     onChange();
   }
   function restore() {
@@ -19,7 +19,7 @@ export function bindViewMode(onChange) {
     apply(saved === "advanced");
   }
   restore();
-  window.addEventListener("pageshow", event => { if (event.persisted) restore(); });
+  window.addEventListener("pageshow", (event) => { if (event.persisted) restore(); });
   toggle.addEventListener("change", () => {
     apply(toggle.checked);
     try { localStorage.setItem(key, document.documentElement.dataset.view); } catch {}

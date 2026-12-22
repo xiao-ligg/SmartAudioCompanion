@@ -129,3 +129,49 @@ export function overridesText(o, intents) {
   if (o.extra_instruction) parts.push(`要求：${o.extra_instruction}`);
   return parts.join("；");
 }
+
+// ------------------------------------------------------------ 微信式显示：时间、头像
+const pad2 = (n) => String(n).padStart(2, "0");
+const WEEKDAY = ["星期日", "星期一", "星期二", "星期三", "星期四", "星期五", "星期六"];
+
+function dayDiff(d, now = new Date()) {
+  const a = new Date(d.getFullYear(), d.getMonth(), d.getDate());
+  const b = new Date(now.getFullYear(), now.getMonth(), now.getDate());
+  return Math.round((b - a) / 86400000);
+}
+
+/** 聊天列表的时间：今天 HH:MM，昨天，一周内星期几，更早 YY/M/D。 */
+export function fmtListTime(iso) {
+  if (!iso) return "";
+  const d = new Date(iso);
+  const days = dayDiff(d);
+  if (days <= 0) return `${pad2(d.getHours())}:${pad2(d.getMinutes())}`;
+  if (days === 1) return "昨天";
+  if (days < 7) return WEEKDAY[d.getDay()];
+  return `${String(d.getFullYear()).slice(2)}/${d.getMonth() + 1}/${d.getDate()}`;
+}
+
+/** 消息之间的时间标签：今天 HH:MM，昨天 HH:MM，一周内 星期几 HH:MM，更早写完整日期。 */
+export function fmtChatTime(iso) {
+  if (!iso) return "";
+  const d = new Date(iso);
+  const hm = `${pad2(d.getHours())}:${pad2(d.getMinutes())}`;
+  const days = dayDiff(d);
+  if (days <= 0) return hm;
+  if (days === 1) return `昨天 ${hm}`;
+  if (days < 7) return `${WEEKDAY[d.getDay()]} ${hm}`;
+  return `${d.getFullYear()}年${d.getMonth() + 1}月${d.getDate()}日 ${hm}`;
+}
+
+const AVATAR_COLORS = ["#5b8ff9", "#61c08f", "#f6a04d", "#e8684a", "#9270ca", "#3fb1c5", "#d0648a", "#7a9a3a",
+  "#c58a3f", "#5d7092"];
+
+/** 默认头像：按 seed（角色卡 id）取色，显示名字的第一个字。 */
+export function avatar(name, seed, size = "") {
+  let h = 0;
+  for (const ch of String(seed || name || "")) h = (h * 31 + ch.codePointAt(0)) >>> 0;
+  const first = [...String(name || "?").trim()][0] || "?";
+  return `<span class="avatar ${size}" style="--av:${AVATAR_COLORS[h % AVATAR_COLORS.length]}" aria-hidden="true">${esc(first)}</span>`;
+}
+
+export const MY_AVATAR = `<span class="avatar me" aria-hidden="true">我</span>`;
